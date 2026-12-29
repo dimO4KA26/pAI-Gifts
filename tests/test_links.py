@@ -68,6 +68,22 @@ class TestTelegramGiftUrl:
     def test_non_latin_no_url(self):
         assert telegram_gift_url("Подарок", 5) is None
 
+    @pytest.mark.parametrize("number", [0, -1, -3046])
+    def test_non_positive_number_no_url(self, number):
+        # Задача 9: номера 0 и отрицательные ссылкой не становятся
+        # (иначе получился бы адрес вида «...--1» или «...-0»).
+        assert telegram_gift_url("Durov's Cap", number) is None
+
+    @pytest.mark.parametrize("number", [True, False])
+    def test_bool_number_no_url(self, number):
+        # Задача 9: bool — подвид int в Python, но номером подарка не является.
+        assert telegram_gift_url("Durov's Cap", number) is None
+
+    def test_zero_and_bool_lots_have_no_button(self):
+        # Следствие для кнопок: lot_button для таких лотов кнопки не строит.
+        assert lot_button(make_lot(collection="Xmas Stocking", number=0)) is None
+        assert lot_button(make_lot(collection="Xmas Stocking", number=True)) is None
+
 
 # -- Валидация URL ----------------------------------------------------------------
 

@@ -19,7 +19,10 @@ from bot import main as bot_main
 from bot.storage.database import FilterStorage
 
 # Фиктивный токен ТОЛЬКО под формат Telegram (цифры + ":" + длинный хвост).
-FAKE_TOKEN = "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"
+# Собран из частей нарочно: целый «пример из документации Telegram» в коде
+# не пишем, чтобы автоматические сканеры секретов не срабатывали ложно
+# (та же замена сделана в bot/main.py в задаче 9).
+FAKE_TOKEN = "123456:" + "A" * 24
 
 
 @pytest.fixture

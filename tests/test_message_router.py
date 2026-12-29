@@ -167,3 +167,40 @@ class TestLengthLimit:
         reply = router.handle_message("/search Что-то", 1)
         assert len(reply) <= 4096
         assert reply.endswith("(ответ обрезан под лимит Telegram)")
+
+
+class TestWithButtonsTruncation:
+    """Задача 9: кнопки убираются только при реальной обрезке текста."""
+
+    def _reply(self, text):
+        from bot.services.links import Button, Reply
+
+        button = Button(text="Посмотреть подарок", url="https://t.me/nft/XmasStocking-5")
+        return MessageRouter._with_buttons(Reply(text=text, buttons=(button,)))  # noqa: SLF001
+
+    def test_short_text_keeps_buttons(self):
+        reply = self._reply("короткий ответ")
+        assert len(reply.buttons) == 1
+        assert reply.text == "короткий ответ"
+
+    def test_exactly_4096_without_truncation_keeps_buttons(self):
+        # Ровно 4096 символов — обрезки не было, кнопки должны остаться.
+        text = "а" * 4096
+        reply = self._reply(text)
+        assert reply.text == text
+        assert len(reply.buttons) == 1
+
+    def test_over_limit_text_is_truncated_and_buttons_removed(self):
+        reply = self._reply("б" * 4097)
+        assert len(reply.text) == 4096
+        assert reply.buttons == ()
+
+    def test_already_truncated_text_removes_buttons(self):
+        # Службы /search и /deal уже обрезали ответ до 4096 с пометкой —
+        # кнопок к обрезанным лотам быть не должно.
+        from bot.services.formatting import truncate_for_telegram
+
+        truncated = truncate_for_telegram("в" * 5000)
+        assert len(truncated) == 4096
+        reply = self._reply(truncated)
+        assert reply.buttons == ()

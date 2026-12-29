@@ -29,7 +29,11 @@ fi
 # Активируем окружение и ставим/обновляем зависимости.
 # shellcheck disable=SC1091
 source .venv/bin/activate
-python -m pip install --quiet -r requirements.txt
+if ! python -m pip install --quiet -r requirements.txt; then
+  echo "Не удалось установить зависимости из requirements.txt."
+  echo "Проверьте интернет (при первом запуске он нужен) и запустите скрипт снова."
+  exit 1
+fi
 
 # Напоминалка про настройки (бот без .env сам напечатает инструкцию).
 if [ ! -f .env ] && [ -f .env.example ]; then

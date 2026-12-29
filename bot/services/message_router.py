@@ -127,13 +127,21 @@ class MessageRouter:
 
     @staticmethod
     def _with_buttons(service_reply: Reply) -> Reply:
-        """Прикрепить кнопки, только если ответ целиком влез в лимит Telegram.
+        """Прикрепить кнопки, только если текст реально не обрезался.
 
-        Если текст пришлось обрезать (его длина ровно равна лимиту), кнопок
-        нет: иначе могли бы остаться кнопки к лотам, которых в обрезанном
-        тексте уже нет.
+        Если исходный текст длиннее лимита Telegram, его приходится
+        обрезать — тогда кнопок нет: иначе могли бы остаться кнопки
+        к лотам, которых в обрезанном тексте уже нет. Текст ровно
+        в лимит (4096 символов) без обрезки кнопок не теряет.
+        Уже обрезанный службами текст опознаётся по служебной пометке
+        обрезки: форматтеры /search и /deal возвращают ровно 4096
+        символов с этой пометкой, и такие кнопки тоже убираем.
         """
-        text = truncate_for_telegram(service_reply.text)
-        if len(text) >= TELEGRAM_MAX_LENGTH:
+        original_text = service_reply.text
+        text = truncate_for_telegram(original_text)
+        was_truncated = len(original_text) > TELEGRAM_MAX_LENGTH or (
+            "… (ответ обрезан под лимит Telegram)" in original_text
+        )
+        if was_truncated:
             return Reply(text=text)
         return Reply(text=text, buttons=service_reply.buttons)

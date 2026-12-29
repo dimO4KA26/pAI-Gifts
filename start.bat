@@ -28,6 +28,12 @@ if not exist .venv (
 
 call .venv\Scripts\activate.bat
 python -m pip install --quiet -r requirements.txt
+if errorlevel 1 (
+  echo Не удалось установить зависимости из requirements.txt.
+  echo Проверьте интернет и запустите start.bat снова.
+  pause
+  exit /b 1
+)
 
 if not exist .env (
   echo Подсказка: файла .env нет. Скопируйте .env.example в .env и впишите BOT_TOKEN и OWNER_ID.
