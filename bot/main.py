@@ -89,12 +89,17 @@ def main() -> int:
     from aiogram.utils.token import TokenValidationError
 
     from bot.services.access import AccessPolicy
+    from bot.services.filter_service import FilterService
     from bot.services.gift_service import GiftService
     from bot.services.message_router import MessageRouter
     from bot.sources.thermos import ThermosSource
+    from bot.storage.database import FilterStorage
     from bot.telegram.app import run_bot
 
     source = ThermosSource(auth_key=auth_key)
+    # Хранилище фильтров: база SQLite в data/bot.db (папка создаётся сама,
+    # в репозиторий не попадает). Закрывается в finally ниже при любом выходе.
+    storage = FilterStorage(Path("data") / "bot.db")
     access = AccessPolicy(owner_id_text)
     if owner_id_text is not None and owner_id_text.strip() and access.owner_id is None:
         print(
@@ -104,6 +109,7 @@ def main() -> int:
     router_service = MessageRouter(
         access=access,
         gift_service=GiftService(source),
+        filter_service=FilterService(source, storage),
     )
 
     try:
@@ -120,6 +126,8 @@ def main() -> int:
     except TelegramNetworkError:
         print(_NETWORK_INSTRUCTION)
         return 1
+    finally:
+        storage.close()
 
 
 def _run() -> NoReturn:

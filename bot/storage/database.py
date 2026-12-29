@@ -1,0 +1,395 @@
+"""SQLite-хранилище бота: сохранённые фильтры и уже замеченные лоты (задача 7).
+
+Файл базы по умолчанию — ``data/bot.db`` (папка ``data/`` в .gitignore и
+создаётся автоматически). Здесь только база, без Telegram и без сети.
+
+Таблицы:
+
+— ``filters``: id, collection (обязательно), model, backdrop,
+  max_price_nano (целые нанотоны или NULL), min_diff_percent (строка с точным
+  Decimal, по умолчанию «10»), created_at;
+— ``seen_lots``: уже замеченные события (лоты). Ключ повтора —
+  marketplace + external_id + price_nano (PRIMARY KEY): тот же лот с той же
+  ценой повторно не проходит отбор. filter_id здесь — только запись о том,
+  какой фильтр первым заметил этот лот; ключ повтора от фильтра НЕ зависит.
+  Снижение цены (новый, меньший price_nano того же лота) — новое событие.
+
+Все SQL-запросы параметризованные (значения передаются через «?»), строки
+в запросы не конкатенируются. Соединение одно на экземпляр хранилища,
+доступ к нему защищён блокировкой (бот вызывает логику из разных потоков),
+закрытие — методом ``close()``. Включён режим WAL (журнал рядом с базой;
+файлы ``*.db-wal``/``*.db-shm`` уже в .gitignore).
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Optional, Union
+
+# База по умолчанию: папка data/ рядом с местом запуска бота (корень проекта).
+DEFAULT_DB_PATH = Path("data") / "bot.db"
+
+# Максимум сохранённых фильтров у владельца (правило задачи 7).
+MAX_FILTERS = 5
+
+# Порог разницы по умолчанию, если человек не указал «разница=...».
+DEFAULT_MIN_DIFF_PERCENT = Decimal("10")
+
+# Разумный диапазон процента: больше 0 и не больше 99.
+_MIN_DIFF_EXCLUSIVE = Decimal("0")
+_MAX_DIFF_PERCENT = Decimal("99")
+
+
+class TooManyFiltersError(ValueError):
+    """Попытка сохранить фильтр сверх лимита MAX_FILTERS."""
+
+
+@dataclass(frozen=True)
+class SavedFilter:
+    """Один сохранённый фильтр выгодных лотов (строка таблицы filters).
+
+    Цены — целые нанотоны (int или None). min_diff_percent — точный Decimal
+    (без float): в базе хранится строкой, чтобы не терять точность.
+    """
+
+    id: int
+    collection: str
+    model: Optional[str] = None
+    backdrop: Optional[str] = None
+    max_price_nano: Optional[int] = None
+    min_diff_percent: Decimal = DEFAULT_MIN_DIFF_PERCENT
+    created_at: str = ""
+
+    @property
+    def min_diff_percent_text(self) -> str:
+        """Процент как короткая строка для показа человеку («10», «12.5»)."""
+        return _percent_to_storage_text(self.min_diff_percent)
+
+
+def _now_text() -> str:
+    """Текущее время в UTC одной строкой ISO (для created_at/seen_at)."""
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _percent_to_storage_text(value: Decimal) -> str:
+    """Decimal -> каноничная строка для базы («10», «12.5», без лишних нулей)."""
+    return format(value.normalize(), "f")
+
+
+def _to_decimal_percent(value: Union[Decimal, int, str]) -> Decimal:
+    """Привести процент к Decimal и проверить разумный диапазон (0, 99]."""
+    if isinstance(value, bool):
+        raise ValueError("процент разницы должен быть числом, получено «да/нет»")
+    try:
+        percent = value if isinstance(value, Decimal) else Decimal(str(value))
+    except InvalidOperation:
+        raise ValueError(f"процент разницы не похож на число: {value!r}") from None
+    if not percent.is_finite():
+        raise ValueError("процент разницы должен быть конечным числом")
+    if percent <= _MIN_DIFF_EXCLUSIVE or percent > _MAX_DIFF_PERCENT:
+        raise ValueError(
+            "процент разницы должен быть больше 0 и не больше 99, "
+            f"получено «{value}»"
+        )
+    return percent
+
+
+def _clean_optional_text(value: Optional[str]) -> Optional[str]:
+    """Обрезать текст; пустой после обрезки — None."""
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def _validate_price_nano(value: Optional[int]) -> Optional[int]:
+    """Цена в нанотонах: None или целое неотрицательное число (не bool)."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("цена должна быть целым числом нанотонов или отсутствовать")
+    if value < 0:
+        raise ValueError("цена в нанотонах не может быть отрицательной")
+    return value
+
+
+_CREATE_FILTERS_SQL = """
+CREATE TABLE IF NOT EXISTS filters (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    collection TEXT NOT NULL,
+    model TEXT,
+    backdrop TEXT,
+    max_price_nano INTEGER,
+    min_diff_percent TEXT NOT NULL DEFAULT '10',
+    created_at TEXT NOT NULL
+)
+"""
+
+# Ключ повтора — первые три столбца (PRIMARY KEY). filter_id — информационный:
+# фильтр, который первым заметил лот по этой цене. Внешнего ключа нет намеренно:
+# при удалении фильтра уже замеченные лоты не «забываются».
+_CREATE_SEEN_SQL = """
+CREATE TABLE IF NOT EXISTS seen_lots (
+    marketplace TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    price_nano INTEGER NOT NULL,
+    filter_id INTEGER,
+    seen_at TEXT NOT NULL,
+    PRIMARY KEY (marketplace, external_id, price_nano)
+)
+"""
+
+
+class FilterStorage:
+    """SQLite-хранилище: фильтры и замеченные лоты.
+
+    Одно соединение на экземпляр, все операции под блокировкой.
+    ``path=None`` — база по умолчанию ``data/bot.db``; папка создаётся сама.
+    После ``close()`` операции запрещены (ValueError), повторный close() — нет.
+    """
+
+    def __init__(self, path: Union[str, Path, None] = None) -> None:
+        self._path = Path(path) if path is not None else DEFAULT_DB_PATH
+        if str(self._path) != ":memory:":
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._closed = False
+        self._connection = sqlite3.connect(
+            str(self._path), check_same_thread=False
+        )
+        self._connection.row_factory = sqlite3.Row
+        with self._lock:
+            # WAL: журнал рядом с базой, читатели не блокируют писателя.
+            # Для :memory: SQLite сам вернёт обычный журнал — это нормально.
+            self._connection.execute("PRAGMA journal_mode=WAL")
+            self._connection.execute(_CREATE_FILTERS_SQL)
+            self._connection.execute(_CREATE_SEEN_SQL)
+            self._connection.commit()
+
+    # -- жизненный цикл -----------------------------------------------------------
+
+    def close(self) -> None:
+        """Аккуратно закрыть соединение. Повторный вызов безопасен."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._connection.close()
+
+    def __enter__(self) -> "FilterStorage":
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def _ensure_open(self) -> sqlite3.Connection:
+        if self._closed:
+            raise ValueError("хранилище уже закрыто")
+        return self._connection
+
+    # -- фильтры ------------------------------------------------------------------
+
+    def add_filter(
+        self,
+        collection: str,
+        *,
+        model: Optional[str] = None,
+        backdrop: Optional[str] = None,
+        max_price_nano: Optional[int] = None,
+        min_diff_percent: Union[Decimal, int, str] = DEFAULT_MIN_DIFF_PERCENT,
+    ) -> SavedFilter:
+        """Сохранить новый фильтр и вернуть его с id и created_at.
+
+        Лимит MAX_FILTERS проверяется здесь же, внутри транзакции:
+        сверх лимита — TooManyFiltersError и ничего не записывается.
+        """
+        if not isinstance(collection, str) or not collection.strip():
+            raise ValueError("коллекция фильтра обязательна и не должна быть пустой")
+        clean_collection = collection.strip()
+        clean_model = _clean_optional_text(model)
+        clean_backdrop = _clean_optional_text(backdrop)
+        clean_price = _validate_price_nano(max_price_nano)
+        percent = _to_decimal_percent(min_diff_percent)
+        created_at = _now_text()
+
+        with self._lock:
+            connection = self._ensure_open()
+            # «with connection» — транзакция: коммит при успехе, откат при ошибке.
+            with connection:
+                count = connection.execute(
+                    "SELECT COUNT(*) AS n FROM filters"
+                ).fetchone()["n"]
+                if count >= MAX_FILTERS:
+                    raise TooManyFiltersError(
+                        f"достигнут лимит фильтров: уже {count} "
+                        f"(максимум {MAX_FILTERS})"
+                    )
+                cursor = connection.execute(
+                    "INSERT INTO filters"
+                    " (collection, model, backdrop, max_price_nano,"
+                    "  min_diff_percent, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        clean_collection,
+                        clean_model,
+                        clean_backdrop,
+                        clean_price,
+                        _percent_to_storage_text(percent),
+                        created_at,
+                    ),
+                )
+                filter_id = int(cursor.lastrowid)
+        return SavedFilter(
+            id=filter_id,
+            collection=clean_collection,
+            model=clean_model,
+            backdrop=clean_backdrop,
+            max_price_nano=clean_price,
+            min_diff_percent=percent,
+            created_at=created_at,
+        )
+
+    def list_filters(self) -> list[SavedFilter]:
+        """Все сохранённые фильтры по возрастанию id."""
+        with self._lock:
+            connection = self._ensure_open()
+            rows = connection.execute(
+                "SELECT id, collection, model, backdrop, max_price_nano,"
+                " min_diff_percent, created_at FROM filters ORDER BY id ASC"
+            ).fetchall()
+        return [self._row_to_filter(row) for row in rows]
+
+    def get_filter(self, filter_id: int) -> Optional[SavedFilter]:
+        """Один фильтр по id или None, если такого нет."""
+        with self._lock:
+            connection = self._ensure_open()
+            row = connection.execute(
+                "SELECT id, collection, model, backdrop, max_price_nano,"
+                " min_diff_percent, created_at FROM filters WHERE id = ?",
+                (filter_id,),
+            ).fetchone()
+        return self._row_to_filter(row) if row is not None else None
+
+    def delete_filter(self, filter_id: int) -> bool:
+        """Удалить фильтр по id. True — удалён, False — такого не было."""
+        with self._lock:
+            connection = self._ensure_open()
+            with connection:
+                cursor = connection.execute(
+                    "DELETE FROM filters WHERE id = ?", (filter_id,)
+                )
+                return cursor.rowcount > 0
+
+    def count_filters(self) -> int:
+        """Сколько фильтров сейчас сохранено."""
+        with self._lock:
+            connection = self._ensure_open()
+            row = connection.execute(
+                "SELECT COUNT(*) AS n FROM filters"
+            ).fetchone()
+        return int(row["n"])
+
+    # -- уже замеченные лоты -------------------------------------------------------
+
+    def check_and_mark_seen(
+        self,
+        *,
+        filter_id: Optional[int],
+        marketplace: str,
+        external_id: str,
+        price_nano: int,
+    ) -> bool:
+        """Проверить лот и, если он новый, отметить замеченным — одним шагом.
+
+        Новый — значит: раньше этот лот (marketplace + external_id) не
+        замечали вовсе ЛИБО сейчас цена НИЖЕ самой низкой из уже замеченных
+        (снижение цены — новое событие). Та же цена или цена выше уже
+        замеченной — повтор: False, ничего не записывается.
+        True — событие новое и записано (с этим filter_id и временем).
+        """
+        clean_market = (marketplace or "").strip()
+        clean_external = (external_id or "").strip()
+        if not clean_market or not clean_external:
+            raise ValueError("у лота должны быть marketplace и external_id")
+        clean_price = _validate_price_nano(price_nano)
+        assert clean_price is not None  # цена лота обязательна; проверка выше
+
+        with self._lock:
+            connection = self._ensure_open()
+            with connection:
+                row = connection.execute(
+                    "SELECT MIN(price_nano) AS min_price FROM seen_lots"
+                    " WHERE marketplace = ? AND external_id = ?",
+                    (clean_market, clean_external),
+                ).fetchone()
+                min_seen = row["min_price"]
+                if min_seen is not None and clean_price >= int(min_seen):
+                    return False
+                connection.execute(
+                    "INSERT INTO seen_lots"
+                    " (marketplace, external_id, price_nano, filter_id, seen_at)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (
+                        clean_market,
+                        clean_external,
+                        clean_price,
+                        filter_id,
+                        _now_text(),
+                    ),
+                )
+                return True
+
+    def is_new_lot(self, marketplace: str, external_id: str, price_nano: int) -> bool:
+        """Только проверить, новый ли это лот по ключу повтора (без записи).
+
+        Правила — как в check_and_mark_seen: новинка — это отсутствие записи
+        или цена ниже самой низкой уже замеченной цены этого лота.
+        """
+        clean_market = (marketplace or "").strip()
+        clean_external = (external_id or "").strip()
+        if not clean_market or not clean_external:
+            raise ValueError("у лота должны быть marketplace и external_id")
+        clean_price = _validate_price_nano(price_nano)
+        assert clean_price is not None
+        with self._lock:
+            connection = self._ensure_open()
+            row = connection.execute(
+                "SELECT MIN(price_nano) AS min_price FROM seen_lots"
+                " WHERE marketplace = ? AND external_id = ?",
+                (clean_market, clean_external),
+            ).fetchone()
+        min_seen = row["min_price"]
+        return min_seen is None or clean_price < int(min_seen)
+
+    def count_seen_lots(self) -> int:
+        """Сколько событий (лот+цена) уже записано как замеченные."""
+        with self._lock:
+            connection = self._ensure_open()
+            row = connection.execute(
+                "SELECT COUNT(*) AS n FROM seen_lots"
+            ).fetchone()
+        return int(row["n"])
+
+    # -- helpers -------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_filter(row: sqlite3.Row) -> SavedFilter:
+        return SavedFilter(
+            id=int(row["id"]),
+            collection=row["collection"],
+            model=row["model"],
+            backdrop=row["backdrop"],
+            max_price_nano=(
+                int(row["max_price_nano"])
+                if row["max_price_nano"] is not None
+                else None
+            ),
+            # Строка из базы -> Decimal напрямую: точно, без float.
+            min_diff_percent=Decimal(str(row["min_diff_percent"])),
+            created_at=row["created_at"],
+        )

@@ -4,7 +4,8 @@
 автора — и возвращает ГОТОВЫЙ ответ: текст и, для /search и /deal, кнопки
 под ним (``Reply``, задача 6). Здесь живёт решение о доступе
 (владелец/чужой/режим настройки) и выбор команды; сама обработка /search и
-/models — в GiftService. Каждое исходящее сообщение проходит через
+/models — в GiftService, фильтров (/add, /filters, /delete, /check) —
+в FilterService. Каждое исходящее сообщение проходит через
 ограничение длины Telegram (4096 символов).
 """
 
@@ -13,11 +14,13 @@ from __future__ import annotations
 from typing import Optional
 
 from bot.services.access import AccessDecision, AccessPolicy
+from bot.services.filter_service import FilterService
 from bot.services.formatting import TELEGRAM_MAX_LENGTH, truncate_for_telegram
 from bot.services.gift_service import GiftService
 from bot.services.links import Reply
 from bot.services.texts import (
     DENIAL_TEXT,
+    FILTERS_UNAVAILABLE_TEXT,
     HELP_TEXT,
     SETUP_HINT_TEXT,
     SETUP_START_TEXT,
@@ -46,9 +49,17 @@ def split_command(text: Optional[str]) -> tuple[Optional[str], str]:
 class MessageRouter:
     """Решает, что ответить. Telegram-слой только передаёт и отправляет."""
 
-    def __init__(self, access: AccessPolicy, gift_service: GiftService) -> None:
+    def __init__(
+        self,
+        access: AccessPolicy,
+        gift_service: GiftService,
+        filter_service: Optional[FilterService] = None,
+    ) -> None:
         self._access = access
         self._gift = gift_service
+        # Необязателен ради обратной совместимости: без него команды
+        # фильтров отвечают честным «недоступны», остальные работают как раньше.
+        self._filters = filter_service
 
     def handle_message(self, text: Optional[str], user_id: int) -> str:
         """Готовый текст ответа на сообщение (обратная совместимость).
@@ -86,6 +97,18 @@ class MessageRouter:
             return self._with_buttons(self._gift.deal_reply(args))
         if command == "models":
             return Reply(text=truncate_for_telegram(self._gift.models(args)))
+        if command in ("add", "filters", "delete", "check"):
+            if self._filters is None:
+                return Reply(text=truncate_for_telegram(FILTERS_UNAVAILABLE_TEXT))
+            if command == "add":
+                text = self._filters.add_filter(args)
+            elif command == "filters":
+                text = self._filters.list_filters()
+            elif command == "delete":
+                text = self._filters.delete_filter(args)
+            else:  # check
+                text = self._filters.check_filters(args)
+            return Reply(text=truncate_for_telegram(text))
         return Reply(text=UNKNOWN_COMMAND_TEXT)
 
     @staticmethod
