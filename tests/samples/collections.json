@@ -1,0 +1,5 @@
+[
+  {"name": "Desk Calendar", "thumbnail_url": "https://cdn.example/col/desk-calendar.png", "gifts_count": 200000},
+  {"name": "Lol Pop", "thumbnail_url": "https://cdn.example/col/lol-pop.png", "gifts_count": 500000},
+  {"name": "Ice Cream", "thumbnail_url": "https://cdn.example/col/ice-cream.png", "gifts_count": 300000}
+]

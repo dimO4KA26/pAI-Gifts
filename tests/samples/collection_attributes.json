@@ -1,0 +1,14 @@
+{
+  "models": [
+    {"name": "Lol Pop", "rarity_per_mille": 30},
+    {"name": "Candy Cane", "rarity_per_mille": 12}
+  ],
+  "backdrops": [
+    {"name": "Pure Gold", "rarity_per_mille": 10},
+    {"name": "Deep Teal", "rarity_per_mille": 15}
+  ],
+  "symbols": [
+    {"name": "Star", "rarity_per_mille": 8},
+    {"name": "Heart", "rarity_per_mille": 12}
+  ]
+}

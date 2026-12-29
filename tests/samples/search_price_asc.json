@@ -1,0 +1,64 @@
+{
+  "items": [
+    {
+      "external_id": "00b30f08-6ed0-41fc-a046-3a7a1f4c3c01",
+      "marketplace": "THERMOS",
+      "collection": "Desk Calendar",
+      "model": {"name": "Desk Calendar", "rarity_per_mille": 25},
+      "backdrop": {"name": "Onyx Black", "rarity_per_mille": 20},
+      "symbol": {"name": "Snowflake", "rarity_per_mille": 5},
+      "number": 151633,
+      "price": "7650000000",
+      "image_url": "https://cdn.example/gift/desk-calendar-151633.png",
+      "lottie_url": "https://cdn.example/gift/desk-calendar-151633.json",
+      "rarity_score": 12.5,
+      "address": null
+    },
+    {
+      "external_id": "81b51619-2f4a-4cde-9f10-4b0b6a9f5c02",
+      "marketplace": "MRKT",
+      "collection": "Lol Pop",
+      "model": {"name": "Lol Pop", "rarity_per_mille": 30},
+      "backdrop": {"name": "Pure Gold", "rarity_per_mille": 10},
+      "symbol": {"name": "Star", "rarity_per_mille": 8},
+      "number": 412007,
+      "price": "8139600000",
+      "image_url": "https://cdn.example/gift/lol-pop-412007.png",
+      "lottie_url": "https://cdn.example/gift/lol-pop-412007.json",
+      "rarity_score": 9.1,
+      "address": null
+    },
+    {
+      "external_id": "c7a90d11-5b3e-47f2-8d61-0e2f7b8a9d03",
+      "marketplace": "MRKT",
+      "collection": "Lol Pop",
+      "model": {"name": "Lol Pop", "rarity_per_mille": 30},
+      "backdrop": {"name": "Deep Teal", "rarity_per_mille": 15},
+      "symbol": {"name": "Heart", "rarity_per_mille": 12},
+      "number": 398220,
+      "price": "8171700000",
+      "image_url": "https://cdn.example/gift/lol-pop-398220.png",
+      "lottie_url": "https://cdn.example/gift/lol-pop-398220.json",
+      "rarity_score": 8.7,
+      "address": null
+    },
+    {
+      "external_id": "f21d4e55-9a0c-4b7e-b3a8-6c1d2e3f4a04",
+      "marketplace": "THERMOS",
+      "collection": "Ice Cream",
+      "model": {"name": "Ice Cream", "rarity_per_mille": 22},
+      "backdrop": {"name": "Mint Fresh", "rarity_per_mille": 18},
+      "symbol": {"name": "Cherry", "rarity_per_mille": 7},
+      "number": 280372,
+      "price": "7782600000",
+      "image_url": "https://cdn.example/gift/ice-cream-280372.png",
+      "lottie_url": "https://cdn.example/gift/ice-cream-280372.json",
+      "rarity_score": 10.3,
+      "unlock_date": "2026-03-01T00:00:00Z",
+      "address": "EQBSampleNftAddressForTestsOnly0000000000000001"
+    }
+  ],
+  "count": 4,
+  "page": 1,
+  "pages": 1
+}
