@@ -160,12 +160,18 @@ class StubFromUser:
 
 
 class StubMessage:
-    """Сообщение-двойник: текст, ID автора и накопитель отправленных ответов."""
+    """Сообщение-двойник: текст, ID автора и накопитель отправленных ответов.
+
+    ``replies`` — тексты ответов; ``reply_markups`` — переданные ``reply_markup``
+    (InlineKeyboardMarkup или None), чтобы проверять отправку кнопок.
+    """
 
     def __init__(self, text: Optional[str], user_id: int) -> None:
         self.text = text
         self.from_user = StubFromUser(user_id)
         self.replies: list[str] = []
+        self.reply_markups: list[object] = []
 
     async def answer(self, text: str, **kwargs) -> None:
         self.replies.append(text)
+        self.reply_markups.append(kwargs.get("reply_markup"))

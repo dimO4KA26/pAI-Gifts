@@ -24,6 +24,10 @@
   об этом пишем (не выдаём её за заявку на конкретную модель);
 — в КАЖДЫЙ ответ /deal добавляется обязательная оговорка про комиссии
   (см. formatting.DEAL_DISCLAIMER).
+
+Кнопки под ответом (задача 6): ``deal_reply`` возвращает ``Reply`` — текст
+плюс Inline-кнопки для самого дешёвого и следующего лота (простые данные из
+bot/services/links.py). Прежний метод ``deal`` возвращает только текст.
 """
 
 from __future__ import annotations
@@ -45,6 +49,7 @@ from bot.services.formatting import (
     format_ton,
     with_deal_disclaimer,
 )
+from bot.services.links import Reply, buttons_for_lots
 from bot.services.references import resolve_attribute, resolve_collection
 from bot.services.search_parsing import ParsedSearchCommand, parse_search_command
 from bot.sources.base import GiftSource, Ordering, SearchFilters
@@ -218,27 +223,42 @@ class DealService:
         self._now_provider = now_provider
 
     def deal(self, args: str) -> str:
-        """Полная обработка /deal: разбор, поиск, сравнение, заявка, оговорка."""
+        """Полная обработка /deal: разбор, поиск, сравнение, заявка, оговорка.
+
+        Возвращает только текст (обратная совместимость); кнопки — в
+        ``deal_reply``.
+        """
+        return self.deal_reply(args).text
+
+    def deal_reply(self, args: str) -> Reply:
+        """Как ``deal``, но с кнопками под ответом (задача 6).
+
+        Кнопки строятся для самого дешёвого лота и следующего похожего —
+        для них есть конкретные данные (collection + number).
+        """
         try:
-            text = self._deal(args)
+            text, subject, next_lot = self._deal(args)
         except SearchCommandError as error:
-            text = f"⚠️ {error}"
+            text, subject, next_lot = f"⚠️ {error}", None, None
         except SourceError as error:
-            text = source_error_text(error)
+            text, subject, next_lot = source_error_text(error), None, None
         except Exception:
             logger.exception("внутренняя ошибка при обработке /deal")
-            text = INTERNAL_ERROR_TEXT
+            text, subject, next_lot = INTERNAL_ERROR_TEXT, None, None
         # Оговорка — в КАЖДОМ ответе /deal, включая ошибки разбора и пустой ответ.
-        return with_deal_disclaimer(text)
+        text = with_deal_disclaimer(text)
+        lots = [lot for lot in (subject, next_lot) if lot is not None]
+        return Reply(text=text, buttons=tuple(buttons_for_lots(lots)))
 
-    def _deal(self, args: str) -> str:
+    def _deal(self, args: str) -> tuple[str, Optional[Lot], Optional[Lot]]:
+        """Разбор и сравнение /deal: (текст, самый дешёвый лот, следующий похожий)."""
         parsed = parse_search_command(args)
 
         collection_name, error_text = resolve_collection(
             self._source, parsed.collection, command_hint="/deal"
         )
         if error_text is not None or collection_name is None:
-            return error_text or INTERNAL_ERROR_TEXT
+            return (error_text or INTERNAL_ERROR_TEXT), None, None
 
         model: Optional[str] = parsed.model
         if model is not None:
@@ -246,7 +266,7 @@ class DealService:
                 self._source, collection_name, "модель", "не найдена", "models", model
             )
             if error_text is not None or model is None:
-                return error_text or INTERNAL_ERROR_TEXT
+                return (error_text or INTERNAL_ERROR_TEXT), None, None
 
         backdrop: Optional[str] = parsed.backdrop
         if backdrop is not None:
@@ -254,7 +274,7 @@ class DealService:
                 self._source, collection_name, "фон", "не найден", "backdrops", backdrop
             )
             if error_text is not None or backdrop is None:
-                return error_text or INTERNAL_ERROR_TEXT
+                return (error_text or INTERNAL_ERROR_TEXT), None, None
 
         symbol: Optional[str] = parsed.symbol
         if symbol is not None:
@@ -262,7 +282,7 @@ class DealService:
                 self._source, collection_name, "символ", "не найден", "symbols", symbol
             )
             if error_text is not None or symbol is None:
-                return error_text or INTERNAL_ERROR_TEXT
+                return (error_text or INTERNAL_ERROR_TEXT), None, None
 
         notes = list(parsed.notes)
         if parsed.markets:
@@ -310,14 +330,16 @@ class DealService:
         lots = sorted(all_lots, key=lambda lot: lot.price_nano)
         deduped = _dedupe_lots(lots)
         if not deduped:
-            return EMPTY_RESULT_TEXT
+            return EMPTY_RESULT_TEXT, None, None
 
         candidates = [lot for lot in deduped if _within_price(lot, parsed)]
         if not candidates:
             return (
                 "Найдены лоты, но ни один не попадает в заданный диапазон цен "
                 "(от=... / до=...). Попробуйте поднять границу «до» или убрать "
-                "фильтр цены."
+                "фильтр цены.",
+                None,
+                None,
             )
 
         subject = candidates[0]
@@ -347,12 +369,16 @@ class DealService:
         buy_order_text = self._buy_order_text(
             collection_name, model, backdrop, symbol, subject
         )
-        return format_deal_result(
-            subject=subject,
-            next_lot=next_lot,
-            difference_percent=difference,
-            buy_order_text=buy_order_text,
-            notes=tuple(notes),
+        return (
+            format_deal_result(
+                subject=subject,
+                next_lot=next_lot,
+                difference_percent=difference,
+                buy_order_text=buy_order_text,
+                notes=tuple(notes),
+            ),
+            subject,
+            next_lot,
         )
 
     def _buy_order_text(

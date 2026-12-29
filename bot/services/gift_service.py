@@ -5,6 +5,11 @@
 ``GiftSource`` и не знает, какая площадка внутри. Ошибки источников
 (SourceError и наследники) превращаются в понятные человеку сообщения —
 traceback до пользователя не доходит.
+
+Для /search и /deal есть также варианты с кнопками (``search_reply`` и
+``deal_reply``, задача 6): они возвращают ``Reply`` — текст плюс Inline-кнопки
+(простые данные из bot/services/links.py), а прежние методы возвращают только
+текст.
 """
 
 from __future__ import annotations
@@ -21,11 +26,12 @@ from bot.services.common import (
 from bot.services.deal_service import DealService
 from bot.services.errors import SearchCommandError
 from bot.services.formatting import SEARCH_LIMIT, format_models, format_search_result
+from bot.services.links import Reply, buttons_for_lots
 from bot.services.references import resolve_attribute, resolve_collection
 from bot.services.search_parsing import parse_search_command
 from bot.sources.base import GiftSource, Ordering, SearchFilters
 from bot.sources.exceptions import SourceError
-from bot.sources.models import CollectionAttributes
+from bot.sources.models import CollectionAttributes, Lot
 
 logger = logging.getLogger(__name__)
 
@@ -43,25 +49,35 @@ class GiftService:
     # -- /search --------------------------------------------------------------------
 
     def search(self, args: str) -> str:
-        """Полная обработка /search: разбор, подсказки, поиск, форматирование."""
+        """Полная обработка /search: разбор, подсказки, поиск, форматирование.
+
+        Возвращает только текст (обратная совместимость); кнопки — в
+        ``search_reply``.
+        """
+        return self.search_reply(args).text
+
+    def search_reply(self, args: str) -> Reply:
+        """Как ``search``, но с кнопками под ответом (задача 6)."""
         try:
-            return self._search(args)
+            text, items = self._search(args)
         except SearchCommandError as error:
-            return f"⚠️ {error}"
+            return Reply(text=f"⚠️ {error}")
         except SourceError as error:
-            return source_error_text(error)
+            return Reply(text=source_error_text(error))
         except Exception:
             logger.exception("внутренняя ошибка при обработке /search")
-            return INTERNAL_ERROR_TEXT
+            return Reply(text=INTERNAL_ERROR_TEXT)
+        return Reply(text=text, buttons=tuple(buttons_for_lots(items)))
 
-    def _search(self, args: str) -> str:
+    def _search(self, args: str) -> tuple[str, list[Lot]]:
+        """Разбор и поиск /search: возвращает (текст ответа, показанные лоты)."""
         parsed = parse_search_command(args)
 
         collection_name, error_text = resolve_collection(
             self._source, parsed.collection, limit=_SUGGEST_LIMIT
         )
         if error_text is not None or collection_name is None:
-            return error_text or INTERNAL_ERROR_TEXT
+            return (error_text or INTERNAL_ERROR_TEXT), []
 
         model: Optional[str] = parsed.model
         if model is not None:
@@ -75,7 +91,7 @@ class GiftService:
                 limit=_SUGGEST_LIMIT,
             )
             if error_text is not None or model is None:
-                return error_text or INTERNAL_ERROR_TEXT
+                return (error_text or INTERNAL_ERROR_TEXT), []
 
         backdrop: Optional[str] = parsed.backdrop
         if backdrop is not None:
@@ -89,7 +105,7 @@ class GiftService:
                 limit=_SUGGEST_LIMIT,
             )
             if error_text is not None or backdrop is None:
-                return error_text or INTERNAL_ERROR_TEXT
+                return (error_text or INTERNAL_ERROR_TEXT), []
 
         symbol: Optional[str] = parsed.symbol
         if symbol is not None:
@@ -103,7 +119,7 @@ class GiftService:
                 limit=_SUGGEST_LIMIT,
             )
             if error_text is not None or symbol is None:
-                return error_text or INTERNAL_ERROR_TEXT
+                return (error_text or INTERNAL_ERROR_TEXT), []
 
         filters = SearchFilters(
             collection=collection_name,
@@ -120,9 +136,12 @@ class GiftService:
         )
         result = self._source.search_lots(filters)
         formatted = format_search_result(result, now=self._now_provider())
+        # Лоты, которые реально показаны в ответе (первые SEARCH_LIMIT) —
+        # именно для них строим кнопки (задача 6).
+        items = list(result.items)[:SEARCH_LIMIT]
         if parsed.notes:
-            return "\n".join([*parsed.notes, formatted])
-        return formatted
+            return "\n".join([*parsed.notes, formatted]), items
+        return formatted, items
 
     # -- /models --------------------------------------------------------------------
 
@@ -158,5 +177,13 @@ class GiftService:
     # -- /deal ----------------------------------------------------------------------
 
     def deal(self, args: str) -> str:
-        """Полная обработка /deal: сравнение самого дешёвого лота со следующим похожим."""
-        return self._deal_service.deal(args)
+        """Полная обработка /deal: сравнение самого дешёвого лота со следующим похожим.
+
+        Возвращает только текст (обратная совместимость); кнопки — в
+        ``deal_reply``.
+        """
+        return self.deal_reply(args).text
+
+    def deal_reply(self, args: str) -> Reply:
+        """Как ``deal``, но с кнопками под ответом (задача 6)."""
+        return self._deal_service.deal_reply(args)
