@@ -28,6 +28,7 @@ from bot.services.texts import (
     SETUP_HINT_TEXT,
 )
 from bot.sources.base import SearchFilters
+from bot.sources.exceptions import SourceNetworkError
 from bot.sources.models import (
     Attribute,
     Collection,
@@ -619,3 +620,63 @@ class TestCheckOptionalArg:
         service = make_service(plain_source(), storage)
         text = service.check_filters("abc")
         assert "ID" in text
+
+
+class TestCheckSourceErrorIsolation:
+    """Ошибка источника на одном фильтре не выбрасывает находки других (/check).
+
+    Правка по независимой проверке PR №8: SourceError ловится отдельно для
+    каждого фильтра внутри цикла — иначе уже найденные и отмеченные в базе
+    лоты первого фильтра терялись из ответа при ошибке на втором.
+    """
+
+    def make_service_two_filters(self, storage: FilterStorage) -> FilterService:
+        lots = [
+            make_lot(external_id="a", number=1, price_nano=8 * TON),
+            make_lot(external_id="b", number=2, price_nano=10 * TON),
+        ]
+
+        class FailForLolPop(PagedSource):
+            def search_lots(self, filters: SearchFilters) -> SearchResult:
+                if filters.collection == "Lol Pop":
+                    self.search_calls.append(filters)
+                    raise SourceNetworkError("сбой сети для теста")
+                return super().search_lots(filters)
+
+        service = make_service(FailForLolPop(pages=[lots], pages_total=1), storage)
+        assert "сохранён" in service.add_filter("Xmas Stocking")  # ID=1, работает
+        assert "сохранён" in service.add_filter("Lol Pop")        # ID=2,.source падает
+        return service
+
+    def test_second_filter_error_keeps_first_filter_deals(
+        self, storage: FilterStorage
+    ) -> None:
+        service = self.make_service_two_filters(storage)
+
+        text = service.check_filters("")
+
+        # Находка первого фильтра в ответе есть, несмотря на ошибку второго.
+        assert "ID=1" in text
+        assert "найдено новых: 1" in text
+        assert "8 TON" in text
+        # Ошибка второго фильтра показана отдельно, сам /check не упал.
+        assert "ID=2" in text
+        assert "не удалось проверить" in text
+        assert "Не удалось связаться с Thermos" in text
+        assert DEAL_DISCLAIMER in text
+        # Лот первого фильтра отмечен в базе: повторно он не покажется.
+        assert storage.is_new_lot("MRKT", "a", 8 * TON) is False
+        again = service.check_filters("")
+        assert "новых выгодных лотов нет" in again
+
+    def test_single_failing_filter_shown_without_crash(
+        self, storage: FilterStorage
+    ) -> None:
+        service = self.make_service_two_filters(storage)
+
+        text = service.check_filters("2")
+
+        assert "ID=2" in text
+        assert "не удалось проверить" in text
+        assert "Не удалось связаться с Thermos" in text
+        assert DEAL_DISCLAIMER in text

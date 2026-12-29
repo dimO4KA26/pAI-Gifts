@@ -465,9 +465,18 @@ class FilterService:
             sections: list[str] = []
             total_new = 0
             for saved in targets:
-                deals = self.find_new_deals(saved)
-                total_new += len(deals)
                 header = f"Фильтр ID={saved.id} ({_describe_filter(saved)}):"
+                try:
+                    deals = self.find_new_deals(saved)
+                except SourceError as error:
+                    # Ошибка одного фильтра не должна выбрасывать из ответа
+                    # уже найденные (и отмеченные в базе) лоты предыдущих:
+                    # иначе эти лоты потеряются из виду навсегда.
+                    sections.append(
+                        f"{header} не удалось проверить: {source_error_text(error)}"
+                    )
+                    continue
+                total_new += len(deals)
                 if not deals:
                     sections.append(f"{header} новых выгодных лотов нет.")
                     continue
