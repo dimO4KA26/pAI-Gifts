@@ -1,0 +1,169 @@
+"""Проверки маршрутизатора сообщений (задача 4): команды, доступ, лимиты.
+
+Без Telegram и сети: MessageRouter + FakeGiftSource. Проверяется, что
+маршрутизатор распознаёт команды, отрезает @username бота, отвечает
+коротко на неизвестное и всегда укладывается в лимит Telegram.
+"""
+
+from bot.services.access import AccessPolicy
+from bot.services.gift_service import GiftService
+from bot.services.message_router import MessageRouter, split_command
+from bot.services.texts import (
+    DENIAL_TEXT,
+    HELP_TEXT,
+    SETUP_HINT_TEXT,
+    SETUP_START_TEXT,
+    START_TEXT,
+    UNKNOWN_COMMAND_TEXT,
+    UNKNOWN_MESSAGE_TEXT,
+)
+from fakes import NOW, FakeGiftSource
+
+
+def make_router(owner_id="424242") -> MessageRouter:
+    source = FakeGiftSource()
+    return MessageRouter(
+        access=AccessPolicy(owner_id),
+        gift_service=GiftService(source, now_provider=lambda: NOW),  # type: ignore[arg-type]
+    )
+
+
+class TestSplitCommand:
+    def test_simple(self):
+        assert split_command("/search abc") == ("search", "abc")
+
+    def test_with_bot_username(self):
+        assert split_command("/search@MyGiftsBot abc; модель=X") == (
+            "search",
+            "abc; модель=X",
+        )
+
+    def test_uppercase(self):
+        assert split_command("/HELP") == ("help", "")
+
+    def test_no_slash(self):
+        assert split_command("привет") == (None, "привет")
+
+    def test_slash_only(self):
+        assert split_command("/") == (None, "")
+
+    def test_empty(self):
+        assert split_command("") == (None, "")
+
+    def test_none(self):
+        assert split_command(None) == (None, "")
+
+    def test_spaces_around(self):
+        assert split_command("  /start  ") == ("start", "")
+
+    def test_args_spaces_trimmed(self):
+        assert split_command("/search   Xmas Stocking ") == ("search", "Xmas Stocking")
+
+
+class TestCommands:
+    def test_start(self):
+        assert make_router().handle_message("/start", 424242) == START_TEXT
+
+    def test_help(self):
+        reply = make_router().handle_message("/help", 424242)
+        assert reply == HELP_TEXT
+        # В /help понятные рабочие примеры.
+        assert "/search Xmas Stocking; модель=Snow" in reply
+        assert "до=10.5" in reply
+        assert "/models Xmas Stocking" in reply
+
+    def test_search_forwarded_to_service(self):
+        source = FakeGiftSource()
+        router = MessageRouter(
+            access=AccessPolicy("1"),
+            gift_service=GiftService(source, now_provider=lambda: NOW),  # type: ignore[arg-type]
+        )
+        router.handle_message("/search Xmas Stocking", 1)
+        # Коллекция не найдена в пустом справочнике — но команда дошла до логики.
+        assert source.collections_calls == 1
+
+    def test_models_forwarded_to_service(self):
+        source = FakeGiftSource()
+        router = MessageRouter(
+            access=AccessPolicy("1"),
+            gift_service=GiftService(source, now_provider=lambda: NOW),  # type: ignore[arg-type]
+        )
+        router.handle_message("/models", 1)  # без аргументов — подсказка формата
+        assert source.collections_calls == 0
+        assert "/models" in router.handle_message("/models", 1)
+
+    def test_unknown_command(self):
+        assert make_router().handle_message("/отчёт", 424242) == UNKNOWN_COMMAND_TEXT
+
+    def test_plain_text_not_understood(self):
+        assert make_router().handle_message("привет", 424242) == UNKNOWN_MESSAGE_TEXT
+
+    def test_none_text_not_understood(self):
+        assert make_router().handle_message(None, 424242) == UNKNOWN_MESSAGE_TEXT
+
+    def test_empty_text_not_understood(self):
+        assert make_router().handle_message("   ", 424242) == UNKNOWN_MESSAGE_TEXT
+
+    def test_command_with_bot_username(self):
+        assert make_router().handle_message("/start@MyGiftsBot", 424242) == START_TEXT
+
+
+class TestAccessRouting:
+    def test_denial_text_for_foreign(self):
+        assert make_router().handle_message("/start", 7) == DENIAL_TEXT
+
+    def test_setup_start(self):
+        assert make_router(owner_id="").handle_message("/start", 7) == (
+            SETUP_START_TEXT.format(user_id=7)
+        )
+
+    def test_setup_other_commands_closed(self):
+        router = make_router(owner_id="")
+        assert router.handle_message("/help", 7) == SETUP_HINT_TEXT
+        assert router.handle_message("/search X", 7) == SETUP_HINT_TEXT
+
+
+class TestLengthLimit:
+    def test_all_replies_within_telegram_limit(self):
+        router = make_router()
+        texts = [
+            "/start",
+            "/help",
+            "/search Xmas Stocking",
+            "/models Xmas Stocking",
+            "/unknowncommand",
+            "привет",
+            None,
+        ]
+        for text in texts:
+            reply = router.handle_message(text, 424242)
+            assert len(reply) <= 4096, f"ответ длиннее лимита для {text!r}"
+
+    def test_huge_search_reply_truncated(self):
+        # Много «длинных» лотов от источника — ответ обязан обрезаться.
+        from bot.sources.models import Collection, SearchResult
+
+        from fakes import make_lot
+
+        lots = [
+            make_lot(
+                collection="Очень Длинное Название Коллекции Подарков" * 10,
+                number=index,
+                model="Модель С Очень Длинным Названием" * 3,
+                backdrop="Фон С Очень Длинным Названием" * 3,
+                symbol="Символ С Очень Длинным Названием" * 3,
+                external_id=f"id-{index}",
+            )
+            for index in range(120)
+        ]
+        source = FakeGiftSource(
+            collections=[Collection(name="Что-то")],
+            search_result=SearchResult(items=lots, count=120),
+        )
+        router = MessageRouter(
+            access=AccessPolicy("1"),
+            gift_service=GiftService(source, now_provider=lambda: NOW),  # type: ignore[arg-type]
+        )
+        reply = router.handle_message("/search Что-то", 1)
+        assert len(reply) <= 4096
+        assert reply.endswith("(ответ обрезан под лимит Telegram)")
