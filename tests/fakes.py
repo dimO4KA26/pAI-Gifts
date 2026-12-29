@@ -75,6 +75,8 @@ class FakeGiftSource(GiftSource):
         search_error: Optional[Exception] = None,
         collections_error: Optional[Exception] = None,
         attributes_error: Optional[Exception] = None,
+        buy_order_result: Optional[BuyOrderResult] = None,
+        buy_order_error: Optional[Exception] = None,
     ) -> None:
         self.collections = collections if collections is not None else []
         self.attributes = attributes if attributes is not None else {}
@@ -82,9 +84,12 @@ class FakeGiftSource(GiftSource):
         self.search_error = search_error
         self.collections_error = collections_error
         self.attributes_error = attributes_error
+        self.buy_order_result = buy_order_result
+        self.buy_order_error = buy_order_error
         self.search_calls: list[SearchFilters] = []
         self.attributes_calls: list[str] = []
         self.collections_calls = 0
+        self.buy_order_calls: list[dict] = []
 
     def search_lots(self, filters: SearchFilters) -> SearchResult:
         self.search_calls.append(filters)
@@ -111,8 +116,30 @@ class FakeGiftSource(GiftSource):
             return self.attributes[collection_name]
         return CollectionAttributes(name=collection_name)
 
-    def get_best_buy_order(self, *args, **kwargs) -> BuyOrderResult:
-        raise NotImplementedError("в тестах задачи 4 не используется")
+    def get_best_buy_order(
+        self,
+        collection: str,
+        model: Optional[str] = None,
+        backdrop: Optional[str] = None,
+        symbol: Optional[str] = None,
+        markets: Optional[list[str]] = None,
+        depth: int = 1,
+    ) -> BuyOrderResult:
+        self.buy_order_calls.append(
+            {
+                "collection": collection,
+                "model": model,
+                "backdrop": backdrop,
+                "symbol": symbol,
+                "markets": markets,
+                "depth": depth,
+            }
+        )
+        if self.buy_order_error is not None:
+            raise self.buy_order_error
+        if self.buy_order_result is not None:
+            return self.buy_order_result
+        return BuyOrderResult(levels=[])
 
 
 class StubFromUser:

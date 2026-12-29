@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from bot.services.ton_units import format_ton
-from bot.sources.models import CollectionAttributes, SearchResult
+from bot.sources.models import CollectionAttributes, Lot, SearchResult
 
 # Сколько самых дешёвых лотов показываем в /search (и сколько запрашиваем).
 SEARCH_LIMIT = 10
@@ -20,12 +20,19 @@ SEARCH_LIMIT = 10
 TELEGRAM_MAX_LENGTH = 4096
 _TRUNCATION_SUFFIX = "\n\n… (ответ обрезан под лимит Telegram)"
 
+# Обязательная оговорка в КАЖДОМ ответе /deal (задача 5). Без неё ответ
+# не отправляем: разница — между ценами выставления, а не прибыль.
+DEAL_DISCLAIMER = (
+    "Разница между ценами выставления, до вычета комиссий. "
+    "История продаж не учтена, выгода не гарантирована"
+)
+
 _CACHE_NOTE = (
     "ℹ️ Цены взяты из кэша поиска Thermos: это цены ВЫСТАВЛЕНИЯ лотов, "
     "а не продаж; свежесть кэша не гарантирована."
 )
 
-_EMPTY_RESULT_TEXT = (
+EMPTY_RESULT_TEXT = (
     "Ничего не найдено: в кэше поиска Thermos нет лотов по этим условиям.\n"
     "Попробуйте ослабить фильтры — убрать номер, фон, символ или маркет — "
     "или поднять границу «до»."
@@ -40,6 +47,22 @@ def truncate_for_telegram(text: str, limit: int = TELEGRAM_MAX_LENGTH) -> str:
     if cut <= 0:
         return text[:limit]
     return text[:cut] + _TRUNCATION_SUFFIX
+
+
+def with_deal_disclaimer(text: str, limit: int = TELEGRAM_MAX_LENGTH) -> str:
+    """Добавить обязательную оговорку /deal так, чтобы она выжила при обрезке.
+
+    Обычный truncate_for_telegram обрезает хвост, а оговорка должна остаться
+    в КАЖДОМ ответе /deal, поэтому сначала оставляем место под неё.
+    """
+    full = text + "\n\n" + DEAL_DISCLAIMER
+    if len(full) <= limit:
+        return full
+    body_limit = limit - len(_TRUNCATION_SUFFIX) - 2 - len(DEAL_DISCLAIMER)
+    if body_limit <= 0:
+        # Крайний случай (оговорка сама не влезает) — обычная обрезка.
+        return truncate_for_telegram(full, limit)
+    return text[:body_limit] + _TRUNCATION_SUFFIX + "\n\n" + DEAL_DISCLAIMER
 
 
 def parse_unlock_date(value: Optional[str]) -> Optional[datetime]:
@@ -68,7 +91,7 @@ def format_search_result(result: SearchResult, *, now: datetime) -> str:
     """
     items = list(result.items)[:SEARCH_LIMIT]
     if not items:
-        return _EMPTY_RESULT_TEXT
+        return EMPTY_RESULT_TEXT
 
     lines: list[str] = [
         f"🔍 Найдено лотов: {result.count}. Показываю до {SEARCH_LIMIT} "
@@ -122,3 +145,74 @@ def format_models(attributes: CollectionAttributes) -> str:
         f"/search {attributes.name}; модель={example}"
     )
     return truncate_for_telegram("\n".join(lines))
+
+
+# -- /deal ----------------------------------------------------------------------
+
+def _lot_title(lot: Lot) -> str:
+    """Короткий заголовок лота: коллекция и, если есть, номер."""
+    title = lot.collection
+    if lot.number is not None:
+        title += f" #{lot.number}"
+    return title
+
+
+def _lot_attributes(lot: Lot) -> str:
+    """Строка атрибутов лота (модель/фон/символ), что реально пришли от источника."""
+    attrs: list[str] = []
+    if lot.model is not None:
+        attrs.append(f"модель: {lot.model.name}")
+    if lot.backdrop is not None:
+        attrs.append(f"фон: {lot.backdrop.name}")
+    if lot.symbol is not None:
+        attrs.append(f"символ: {lot.symbol.name}")
+    return " · ".join(attrs) if attrs else "атрибуты не указаны"
+
+
+def format_deal_result(
+    *,
+    subject: Lot,
+    next_lot: Optional[Lot],
+    difference_percent: Optional[str],
+    buy_order_text: str,
+    notes: tuple[str, ...] = (),
+) -> str:
+    """Готовый текст ответа на /deal (без оговорки — её добавляет сервис).
+
+    subject — самый дешёвый лот; next_lot — следующий похожий (None, если
+    сравнивать не с чем); difference_percent — готовая строка разницы
+    (None, если посчитать не удалось); buy_order_text — строка заявки.
+    """
+    lines: list[str] = []
+    if notes:
+        lines.extend(notes)
+        lines.append("")
+
+    lines.append(
+        f"💼 Самый дешёвый лот: {_lot_title(subject)} — "
+        f"{format_ton(subject.price_nano)} TON ({subject.marketplace})"
+    )
+    lines.append(f"   {_lot_attributes(subject)}")
+    lines.append("")
+
+    if next_lot is None:
+        lines.append(
+            "сравнить не с чем: это единственный подходящий лот — других "
+            "лотов с той же моделью не найдено."
+        )
+    else:
+        lines.append(
+            f"Следующий похожий лот: {_lot_title(next_lot)} — "
+            f"{format_ton(next_lot.price_nano)} TON ({next_lot.marketplace})"
+        )
+        lines.append(f"   {_lot_attributes(next_lot)}")
+        if difference_percent is None:
+            lines.append("Разница: не удалось посчитать.")
+        elif difference_percent == "0":
+            lines.append("Разница: 0% — цены равны.")
+        else:
+            lines.append(f"Разница: {difference_percent}% — следующий лот дороже.")
+
+    lines.append("")
+    lines.append(buy_order_text)
+    return "\n".join(lines)

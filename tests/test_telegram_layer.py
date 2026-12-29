@@ -57,6 +57,17 @@ class TestHandlers:
         asyncio.run(handle_message(message, service))
         assert message.replies and "555000" in message.replies[0]
 
+    def test_handler_ignores_message_without_from_user(self):
+        # Системное сообщение без автора: не отвечаем, не падаем.
+        class NoAuthorMessage(StubMessage):
+            def __init__(self):
+                super().__init__("/start", user_id=424242)
+                self.from_user = None
+
+        message = NoAuthorMessage()
+        asyncio.run(handle_message(message, make_service()))
+        assert message.replies == []
+
     def test_router_messages_registered(self):
         # У роутера зарегистрирован один обработчик всех входящих сообщений.
         router = build_router(make_service())

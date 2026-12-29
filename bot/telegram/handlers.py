@@ -27,7 +27,11 @@ async def handle_message(message: Message, service: MessageService) -> None:
     в отдельном потоке через asyncio.to_thread — polling не замирает.
     """
     from_user = message.from_user
-    user_id = from_user.id if from_user is not None else 0
+    if from_user is None:
+        # Служебное/системное сообщение без автора: отвечать некому и нечего
+        # проверять по доступу — просто игнорируем его.
+        return
+    user_id = from_user.id
     reply = await asyncio.to_thread(service.handle_message, message.text, user_id)
     await message.answer(reply)
 
