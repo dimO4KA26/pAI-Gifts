@@ -1,8 +1,9 @@
 """Приём и отправка сообщений (aiogram). Логики здесь нет — только мост.
 
 Слой умеет ровно два действия: взять из входящего сообщения текст и ID автора
-и отправить в чат готовый текст ответа, который вернула логика
-(bot/services). Ни разбора команд, ни поиска, ни форматирования здесь нет.
+и отправить в чат готовый ответ, который вернула логика (bot/services): текст
+и, для /search и /deal, Inline-кнопки под ним (задача 6). Ни разбора команд,
+ни поиска, ни форматирования здесь нет — выбор URL остаётся в bot/services.
 """
 
 from __future__ import annotations
@@ -11,13 +12,31 @@ import asyncio
 from typing import Optional, Protocol
 
 from aiogram import Router
-from aiogram.types import Message
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+from bot.services.links import Reply
 
 
 class MessageService(Protocol):
-    """Договор с логикой: текст сообщения и ID автора -> готовый ответ."""
+    """Договор с логикой: текст сообщения и ID автора -> готовый ответ (текст + кнопки)."""
 
-    def handle_message(self, text: Optional[str], user_id: int) -> str: ...
+    def handle_message_reply(self, text: Optional[str], user_id: int) -> Reply: ...
+
+
+def _build_reply_markup(reply: Reply) -> Optional[InlineKeyboardMarkup]:
+    """Превратить кнопки-данные в InlineKeyboardMarkup (по одной кнопке на строку).
+
+    Возвращает None, если кнопок нет — тогда сообщение отправляется без
+    клавиатуры. Выбор URL и текста кнопок делает логика (bot/services).
+    """
+    if not reply.buttons:
+        return None
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=button.text, url=button.url)]
+            for button in reply.buttons
+        ]
+    )
 
 
 async def handle_message(message: Message, service: MessageService) -> None:
@@ -32,8 +51,14 @@ async def handle_message(message: Message, service: MessageService) -> None:
         # проверять по доступу — просто игнорируем его.
         return
     user_id = from_user.id
-    reply = await asyncio.to_thread(service.handle_message, message.text, user_id)
-    await message.answer(reply)
+    reply = await asyncio.to_thread(
+        service.handle_message_reply, message.text, user_id
+    )
+    markup = _build_reply_markup(reply)
+    if markup is None:
+        await message.answer(reply.text)
+    else:
+        await message.answer(reply.text, reply_markup=markup)
 
 
 def build_router(service: MessageService) -> Router:

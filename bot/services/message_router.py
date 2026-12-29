@@ -1,7 +1,8 @@
 """Маршрутизация сообщений: что ответить на входящий текст (без Telegram).
 
 Принимает от Telegram-слоя «сырые» простые данные — текст сообщения и ID его
-автора — и возвращает ГОТОВЫЙ текст ответа. Здесь живёт решение о доступе
+автора — и возвращает ГОТОВЫЙ ответ: текст и, для /search и /deal, кнопки
+под ним (``Reply``, задача 6). Здесь живёт решение о доступе
 (владелец/чужой/режим настройки) и выбор команды; сама обработка /search и
 /models — в GiftService. Каждое исходящее сообщение проходит через
 ограничение длины Telegram (4096 символов).
@@ -12,8 +13,9 @@ from __future__ import annotations
 from typing import Optional
 
 from bot.services.access import AccessDecision, AccessPolicy
-from bot.services.formatting import truncate_for_telegram
+from bot.services.formatting import TELEGRAM_MAX_LENGTH, truncate_for_telegram
 from bot.services.gift_service import GiftService
+from bot.services.links import Reply
 from bot.services.texts import (
     DENIAL_TEXT,
     HELP_TEXT,
@@ -49,32 +51,52 @@ class MessageRouter:
         self._gift = gift_service
 
     def handle_message(self, text: Optional[str], user_id: int) -> str:
-        """Готовый ответ на сообщение. Никогда не бросает исключений наружу.
+        """Готовый текст ответа на сообщение (обратная совместимость).
 
-        Правила доступа (задача 4): чужому — краткий отказ без данных; в режиме
-        настройки — только /start с числовым ID и инструкцией, остальные
-        команды закрыты.
+        Кнопки под ответом — в ``handle_message_reply``.
+        """
+        return self.handle_message_reply(text, user_id).text
+
+    def handle_message_reply(self, text: Optional[str], user_id: int) -> Reply:
+        """Готовый ответ на сообщение: текст + кнопки (задача 6).
+
+        Никогда не бросает исключений наружу. Правила доступа (задача 4):
+        чужому — краткий отказ без данных; в режиме настройки — только
+        /start с числовым ID и инструкцией, остальные команды закрыты.
         """
         decision = self._access.decide(user_id)
         if decision is AccessDecision.DENIED:
-            return DENIAL_TEXT
+            return Reply(text=DENIAL_TEXT)
         if decision is AccessDecision.SETUP_MODE:
             command, _ = split_command(text)
             if command == "start":
-                return SETUP_START_TEXT.format(user_id=user_id)
-            return SETUP_HINT_TEXT
+                return Reply(text=SETUP_START_TEXT.format(user_id=user_id))
+            return Reply(text=SETUP_HINT_TEXT)
 
         command, args = split_command(text)
         if command is None:
-            return UNKNOWN_MESSAGE_TEXT
+            return Reply(text=UNKNOWN_MESSAGE_TEXT)
         if command == "start":
-            return truncate_for_telegram(START_TEXT)
+            return Reply(text=truncate_for_telegram(START_TEXT))
         if command == "help":
-            return truncate_for_telegram(HELP_TEXT)
+            return Reply(text=truncate_for_telegram(HELP_TEXT))
         if command == "search":
-            return truncate_for_telegram(self._gift.search(args))
+            return self._with_buttons(self._gift.search_reply(args))
         if command == "deal":
-            return truncate_for_telegram(self._gift.deal(args))
+            return self._with_buttons(self._gift.deal_reply(args))
         if command == "models":
-            return truncate_for_telegram(self._gift.models(args))
-        return UNKNOWN_COMMAND_TEXT
+            return Reply(text=truncate_for_telegram(self._gift.models(args)))
+        return Reply(text=UNKNOWN_COMMAND_TEXT)
+
+    @staticmethod
+    def _with_buttons(service_reply: Reply) -> Reply:
+        """Прикрепить кнопки, только если ответ целиком влез в лимит Telegram.
+
+        Если текст пришлось обрезать (его длина ровно равна лимиту), кнопок
+        нет: иначе могли бы остаться кнопки к лотам, которых в обрезанном
+        тексте уже нет.
+        """
+        text = truncate_for_telegram(service_reply.text)
+        if len(text) >= TELEGRAM_MAX_LENGTH:
+            return Reply(text=text)
+        return Reply(text=text, buttons=service_reply.buttons)
