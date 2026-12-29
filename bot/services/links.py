@@ -121,9 +121,11 @@ def telegram_gift_url(collection: str, number: Optional[int]) -> Optional[str]:
     """Ссылка на открытую страницу подарка в Telegram, или None.
 
     Нужны и название коллекции, и номер подарка. Ссылка строится только
-    если slug подтвердился и весь URL прошёл валидацию.
+    если slug подтвердился и весь URL прошёл валидацию. Номер должен быть
+    настоящим целым числом больше нуля: bool (True/False — подвид int),
+    ноль и отрицательные номера ссылкой не становятся.
     """
-    if number is None:
+    if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
         return None
     slug = collection_slug(collection)
     if slug is None:

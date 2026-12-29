@@ -393,3 +393,40 @@ def test_retry_after_wait_is_capped(monkeypatch):
     sender = TelegramNotificationSender(bot, OWNER, asyncio.new_event_loop(), max_retries=1)
     assert asyncio.run(sender._send("текст", ())) is True
     assert slept == [300.0]
+
+
+def test_sender_places_one_button_per_row():
+    # Задача 9: отправитель уведомлений кладёт по одной кнопке в ряд —
+    # так же, как handlers.py, а не все кнопки в один ряд.
+    import asyncio
+
+    from aiogram.types import InlineKeyboardMarkup
+
+    from bot.services.links import Button
+    from bot.telegram.sender import TelegramNotificationSender
+
+    captured = {}
+
+    class FakeBot:
+        async def send_message(self, chat_id, text, **kwargs):
+            captured["chat_id"] = chat_id
+            captured["text"] = text
+            captured["markup"] = kwargs.get("reply_markup")
+            return True
+
+    buttons = (
+        Button(text="первая", url="https://t.me/nft/XmasStocking-1"),
+        Button(text="вторая", url="https://t.me/nft/XmasStocking-2"),
+    )
+    sender = TelegramNotificationSender(FakeBot(), OWNER, asyncio.new_event_loop())
+    assert asyncio.run(sender._send("уведомление", buttons)) is True
+
+    markup = captured["markup"]
+    assert isinstance(markup, InlineKeyboardMarkup)
+    assert len(markup.inline_keyboard) == 2
+    assert all(len(row) == 1 for row in markup.inline_keyboard)
+    assert [row[0].text for row in markup.inline_keyboard] == ["первая", "вторая"]
+    assert [row[0].url for row in markup.inline_keyboard] == [
+        "https://t.me/nft/XmasStocking-1",
+        "https://t.me/nft/XmasStocking-2",
+    ]

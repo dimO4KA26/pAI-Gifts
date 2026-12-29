@@ -32,7 +32,9 @@ class TelegramNotificationSender:
     async def _send(self, text: str, buttons: tuple[Button, ...]) -> bool:
         markup = None
         if buttons:
-            markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=b.text, url=b.url) for b in buttons]])
+            markup = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text=b.text, url=b.url)] for b in buttons]
+            )
         retries = 0
         while True:
             try:
@@ -45,4 +47,3 @@ class TelegramNotificationSender:
                 retries += 1
                 wait_seconds = min(max(0.0, float(exc.retry_after)), 300.0)
                 await asyncio.sleep(wait_seconds)
-
