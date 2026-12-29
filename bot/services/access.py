@@ -31,14 +31,18 @@ def parse_owner_id(text: Optional[str]) -> Optional[int]:
     """Разобрать OWNER_ID из .env: число → int, пусто/мусор → None.
 
     None всегда означает «владелец не настроен» — и для пустой строки,
-    и для случайного текста. Telegram ID — положительное целое число.
+    и для случайного текста. Telegram ID — положительное целое число,
+    поэтому 0 и отрицательные значения (а также мусор) считаем незаданными.
     """
     if text is None:
         return None
     cleaned = text.strip()
     if not cleaned.isdigit():
         return None
-    return int(cleaned)
+    value = int(cleaned)
+    if value <= 0:
+        return None
+    return value
 
 
 class AccessPolicy:

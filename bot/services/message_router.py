@@ -73,6 +73,8 @@ class MessageRouter:
             return truncate_for_telegram(HELP_TEXT)
         if command == "search":
             return truncate_for_telegram(self._gift.search(args))
+        if command == "deal":
+            return truncate_for_telegram(self._gift.deal(args))
         if command == "models":
             return truncate_for_telegram(self._gift.models(args))
         return UNKNOWN_COMMAND_TEXT

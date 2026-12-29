@@ -35,6 +35,16 @@ class TestParseOwnerId:
     def test_negative(self):
         assert parse_owner_id("-5") is None
 
+    def test_zero_rejected(self):
+        # Telegram ID — положительное целое; 0 считаем незаданным.
+        assert parse_owner_id("0") is None
+
+    def test_zero_owner_is_setup_mode(self):
+        policy = AccessPolicy("0")
+        assert policy.configured is False
+        assert policy.owner_id is None
+        assert policy.decide(1) is AccessDecision.SETUP_MODE
+
 
 class TestAccessPolicy:
     def test_empty_owner_is_setup_mode(self):
