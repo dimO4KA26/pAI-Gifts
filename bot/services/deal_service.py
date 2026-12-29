@@ -11,6 +11,10 @@
 — лоты запрашиваются по ВСЕМ маркетам и без ограничения по цене: «до=...»
   применяется только к выбору самого дешёвого лота, чтобы ограничение по цене
   не скрыло следующий лот;
+— загрузка по страницам по 20 лотов (живой API Thermos ограничивает
+  per_page <= 20: на 21/25/50/100 отдаёт HTTP 400), не больше
+  DEAL_MAX_PAGES страниц (в сумме не больше 100 лотов); при достижении лимита
+  честно говорится, что дальше не проверялось;
 — один и тот же подарок (collection + number) на двух маркетах сам с собой
   не сравнивается: дубли убираются до выбора «следующего похожего»;
 — разница % = (цена следующего − цена лота) / цена следующего × 100;
@@ -49,9 +53,13 @@ from bot.sources.models import Attribute, BuyOrderTop, Lot
 
 logger = logging.getLogger(__name__)
 
-# Сколько лотов запрашивать, чтобы с запасом найти следующий уникальный
-# похожий лот (сравнение идёт по всем маркетам, без ограничения по цене).
-DEAL_SEARCH_PER_PAGE = 100
+# Сколько лотов запрашивать на странице. Живой API Thermos ограничивает
+# per_page <= 20 (на 21/25/50/100 отдаёт HTTP 400 Bad Request, хотя в
+# спецификации указано 1000 — см. docs/API_THERMOS.md).
+DEAL_SEARCH_PER_PAGE = 20
+
+# Максимум страниц выдачи для сравнения (5 страниц по 20 лотов = 100 лотов).
+DEAL_MAX_PAGES = 5
 
 # Глубина выборки заявок: нужна только самая верхняя (лучшая) заявка.
 DEAL_BUY_ORDER_DEPTH = 1
@@ -270,21 +278,36 @@ class DealService:
 
         # Важно: без фильтра цены и без сужения до одного маркета — иначе
         # «до=...» и «маркет=...» могли бы скрыть следующий похожий лот.
-        filters = SearchFilters(
-            collection=collection_name,
-            model=model,
-            backdrop=backdrop,
-            symbol=symbol,
-            number=parsed.number,
-            ordering=Ordering.PRICE_ASC,
-            page=1,
-            per_page=DEAL_SEARCH_PER_PAGE,
-        )
-        result = self._source.search_lots(filters)
+        # Живой API принимает не больше 20 лотов на страницу (больше → HTTP 400),
+        # поэтому страницами по 20, не больше DEAL_MAX_PAGES (в сумме 100 лотов).
+        all_lots: list[Lot] = []
+        hit_page_cap = True
+        for page in range(1, DEAL_MAX_PAGES + 1):
+            filters = SearchFilters(
+                collection=collection_name,
+                model=model,
+                backdrop=backdrop,
+                symbol=symbol,
+                number=parsed.number,
+                ordering=Ordering.PRICE_ASC,
+                page=page,
+                per_page=DEAL_SEARCH_PER_PAGE,
+            )
+            result = self._source.search_lots(filters)
+            all_lots.extend(result.items)
+            if not result.items:
+                # Пустая страница — конца выдачи достигнуто.
+                hit_page_cap = False
+                break
+            if result.pages is not None and page >= result.pages:
+                # Загрузилась вся выдача по страницам.
+                hit_page_cap = False
+                break
 
-        # API не гарантирует строгого порядка PRICE_ASC между маркетами,
-        # но источник уже пересортировал список по price_nano (int).
-        lots = sorted(result.items, key=lambda lot: lot.price_nano)
+        # Сливаем страницы, пересортировываем по цене (int) — API не гарантирует
+        # строгий порядок PRICE_ASC между маркетами, и источник пересортировывает
+        # только внутри страницы.
+        lots = sorted(all_lots, key=lambda lot: lot.price_nano)
         deduped = _dedupe_lots(lots)
         if not deduped:
             return EMPTY_RESULT_TEXT
@@ -312,6 +335,15 @@ class DealService:
                 next_lot.price_nano - subject.price_nano, next_lot.price_nano
             )
 
+        if hit_page_cap and next_lot is None:
+            # Не утверждаем, что похожие лоты отсутствуют во всей коллекции:
+            # проверить до конца мы не можем (лимит страниц и лимит per_page).
+            notes.append(
+                f"ℹ️ Проверено первые {len(all_lots)} лотов "
+                f"(до {DEAL_MAX_PAGES} страниц по {DEAL_SEARCH_PER_PAGE}). "
+                "Дальнейшая проверка не выполнялась — похожие лоты могут быть глубже."
+            )
+
         buy_order_text = self._buy_order_text(
             collection_name, model, backdrop, symbol, subject
         )
@@ -331,11 +363,17 @@ class DealService:
         symbol: Optional[str],
         subject: Lot,
     ) -> str:
-        """Строка лучшей заявки на покупку. Ошибка заявки не роняет /deal."""
+        """Строка лучшей заявки на покупку. Ошибка заявки не роняет /deal.
+
+        Если модель не задана в команде, заявка запрашивается на модель
+        найденного самого дешёвого лота — иначе заявка из запроса без модели
+        могла бы описать любую модель коллекции.
+        """
+        order_model = model or _attr_name(subject.model)
         try:
             result = self._source.get_best_buy_order(
                 collection=collection,
-                model=model,
+                model=order_model,
                 backdrop=backdrop,
                 symbol=symbol,
                 markets=None,

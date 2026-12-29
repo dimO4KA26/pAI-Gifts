@@ -96,8 +96,18 @@ class FakeGiftSource(GiftSource):
         if self.search_error is not None:
             raise self.search_error
         if self.search_result is not None:
-            return self.search_result
-        return SearchResult(items=[], count=0)
+            result = self.search_result
+            if result.page is None:
+                # Голый ответ без страницы/страниц: считаем его одной страницей,
+                # чтобы цикл страниц /deal не ходил впустую.
+                result = SearchResult(
+                    items=list(result.items),
+                    count=result.count,
+                    page=filters.page,
+                    pages=1,
+                )
+            return result
+        return SearchResult(items=[], count=0, page=filters.page, pages=1)
 
     def get_lot(self, marketplace: str, external_id: str) -> Lot:
         raise NotImplementedError("в тестах задачи 4 не используется")

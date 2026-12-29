@@ -179,10 +179,13 @@ class TestMarkets:
         assert filters.markets is None
         assert filters.marketplace is None
 
-    def test_per_page_is_large_enough(self):
+    def test_per_page_is_max_allowed_by_live_api(self):
         source = make_source([make_lot(number=1)])
         make_service(source).deal("Xmas Stocking")
-        assert source.search_calls[0].per_page == 100
+        # Живой API отдаёт 400 на per_page > 20 (проверено вживую), поэтому
+        # каждый запрос поиска /deal <= 20.
+        assert source.search_calls[0].per_page == 20
+        assert all(call.per_page <= 20 for call in source.search_calls)
 
     def test_ordering_is_price_asc(self):
         source = make_source([make_lot(number=1)])
@@ -254,7 +257,9 @@ class TestBuyOrder:
         assert "7.8501 TON" in text
         call = source.buy_order_calls[0]
         assert call["collection"] == "Xmas Stocking"
-        assert call["model"] is None
+        # Модель не задана в команде — заявка запрашивается на модель самого
+        # дешёвого лота (Snow по умолчанию в make_lot).
+        assert call["model"] == "Snow"
         assert call["markets"] is None
         assert call["depth"] == 1
 
@@ -376,3 +381,178 @@ class TestRouterAndLimit:
         assert len(reply) <= 4096
         assert DEAL_DISCLAIMER in reply
         assert reply.endswith(DEAL_DISCLAIMER)
+
+
+# -- Многостраничная загрузка и заявка по model лота (правка из проверки) --------
+
+class PagingSource(FakeGiftSource):
+    """Источник, отдающий заготовленные страницы вместо одного ответа.
+
+    pages[i] — ответ на страницу (i + 1) с лотsами; страницы за пределом списка
+    отдаются пустыми (конца выдачи).
+    """
+
+    def __init__(self, pages, **kwargs):
+        super().__init__(**kwargs)
+        self._pages = pages
+
+    def search_lots(self, filters):
+        self.search_calls.append(filters)
+        if self.search_error is not None:
+            raise self.search_error
+        page = filters.page
+        if page <= len(self._pages):
+            return self._pages[page - 1]
+        return SearchResult(items=[], count=0, page=page, pages=len(self._pages))
+
+
+def paged_lots(*, count=20, base_price=7_000_000_000, start_number=1, collection="Xmas Stocking", model="Snow"):
+    """Собрать `count` лотов одной коллекции и модели с разными номерами/ценами."""
+    return [
+        make_lot(
+            number=start_number + i,
+            price_nano=base_price + i * 100_000_000,
+            collection=collection,
+            model=model,
+            external_id=f"id-{start_number + i}",
+        )
+        for i in range(count)
+    ]
+
+
+def paged_source(page_sizes, *, pages_hint=None, **kwargs) -> PagingSource:
+    """Источник с page_sizes лотов на странице (например, [20, 20]).
+
+    pages_hint — число страниц, которое отдаёт API (pages) на последней странице.
+    """
+    params = {
+        "collections": COLLECTIONS,
+        "attributes": ATTRIBUTES,
+    }
+    params.update(kwargs)
+    pages = []
+    for index, size in enumerate(page_sizes):
+        start = page_sizes[: index] and sum(page_sizes[:index]) or 0
+        items = paged_lots(count=size, start_number=start + 1)
+        pages.append(
+            SearchResult(
+                items=items,
+                count=sum(page_sizes),
+                page=index + 1,
+                pages=pages_hint,
+            )
+        )
+    return PagingSource(pages, **params)
+
+
+class TestPagination:
+    def test_loads_multiple_pages_with_per_page_20(self):
+        source = paged_source([20, 10], pages_hint=2)
+        text = make_service(source).deal("Xmas Stocking")
+        assert len(source.search_calls) == 2
+        assert all(call.per_page <= 20 for call in source.search_calls)
+        assert source.search_calls[0].page == 1
+        assert source.search_calls[1].page == 2
+        # Слитая выдача отсортирована по цене: самый дешёвый лот — #1.
+        assert "#1" in text
+        assert "7 TON" in text
+        # Следующий похожий — #2.
+        assert "#2" in text
+
+    def test_stops_when_result_pages_reached(self):
+        # API говорит, что страниц ровно 2 — на 3-ю не заходим.
+        source = paged_source([20, 20], pages_hint=2)
+        make_service(source).deal("Xmas Stocking")
+        assert len(source.search_calls) == 2
+
+    def test_stops_on_empty_page(self):
+        # Первая страница непустая, вторая — пустая: считаем, что конец выдачи.
+        source = paged_source([20], pages_hint=None)
+        text = make_service(source).deal("Xmas Stocking")
+        assert len(source.search_calls) == 2
+        assert "#1" in text  # первая страница дошла до ответа
+
+    def test_stops_at_page_cap_with_honest_note(self):
+        # 5 страниц × 20 лотов = 100 лотов, все — один и тот же подарок
+        # (дубли дедуплицируются в один). Литература по выдаче: pages=10.
+        # Следующий лот не найден, но лимит страниц достигнут — пометка честно
+        # говорит, что проверено первые 100 лотов, а не вся коллекция.
+        pages = []
+        for index in range(5):
+            items = [
+                make_lot(
+                    number=1,
+                    price_nano=7_000_000_000 + index * 100_000_000 + i * 10_000_000,
+                    external_id=f"id-{index}-{i}",
+                )
+                for i in range(20)
+            ]
+            pages.append(SearchResult(items=items, count=100, page=index + 1, pages=10))
+        source = PagingSource(pages, collections=COLLECTIONS, attributes=ATTRIBUTES)
+        text = make_service(source).deal("Xmas Stocking")
+        assert len(source.search_calls) == 5
+        assert source.search_calls[-1].page == 5
+        assert "первые 100 лотов" in text
+        assert "не выполнялась" in text
+
+    def test_no_cap_note_when_next_found_within_pages(self):
+        # 5 страниц разных лотов — следующий лот найден внутри 5-й страницы,
+        # поэтому пометки про лимит не будет (лимит не предел).
+        source = paged_source([20, 20, 20, 20, 20], pages_hint=10)
+        text = make_service(source).deal("Xmas Stocking")
+        assert len(source.search_calls) == 5
+        assert "первые 100 лотов" not in text
+        assert "#2" in text  # следующий похожий найден
+
+    def test_search_calls_nonzero_marketplace_filter_absent(self):
+        # Фильтр «маркет=...» всё равно не сужает поиск по страницам.
+        source = paged_source([20], pages_hint=None)
+        make_service(source).deal("Xmas Stocking; маркет=MRKT")
+        for call in source.search_calls:
+            assert call.markets is None
+            assert call.marketplace is None
+
+
+class TestBuyOrderBySubject:
+    def test_order_requested_for_cheapest_lot_model(self):
+        # Команда без модели — заявка запрашивается на модель самого дешёвого лота.
+        lots = [
+            make_lot(number=1, price_nano=7_000_000_000, model="Snow"),
+            make_lot(number=2, price_nano=8_000_000_000, model="Rain", external_id="b"),
+        ]
+        # Первый лот по цене — самый дешёвый (Snow); второй — другой атрибут.
+        source = make_source(lots)
+        text = make_service(source).deal("Xmas Stocking")
+        assert source.buy_order_calls[0]["model"] == "Snow"
+        # При этом заявка остаётся честно подписанной (нет model/backdrop/symbol).
+        assert "Заявка на покупку" in text
+
+    def test_order_not_requested_for_other_lot_model(self):
+        # Заданный в команде маркет не сужается; заявка — по дешёвому лоту.
+        lots = [
+            make_lot(number=1, price_nano=7_000_000_000, model="Snow", external_id="a"),
+            make_lot(number=2, price_nano=8_000_000_000, model="Snow", external_id="b"),
+        ]
+        source = make_source(lots)
+        make_service(source).deal("Xmas Stocking")
+        assert source.buy_order_calls[0]["model"] == "Snow"
+        assert source.buy_order_calls[0]["collection"] == "Xmas Stocking"
+
+    def test_order_model_none_when_cheapest_lot_has_no_model(self):
+        # У самого дешёвого лота модели нет — заявка без фильтра по модели.
+        lots = [
+            make_lot(number=1, price_nano=7_000_000_000, model=None),
+            make_lot(number=2, price_nano=8_000_000_000, model=None, external_id="b"),
+        ]
+        source = make_source(lots)
+        make_service(source).deal("Xmas Stocking")
+        assert source.buy_order_calls[0]["model"] is None
+
+    def test_explicit_model_command_keeps_model(self):
+        lots = [
+            make_lot(number=1, price_nano=7_000_000_000, model="Snow", external_id="a"),
+            make_lot(number=2, price_nano=8_000_000_000, model="Rain", external_id="b"),
+        ]
+        source = make_source(lots)
+        make_service(source).deal("Xmas Stocking; модель=Snow")
+        assert source.buy_order_calls[0]["model"] == "Snow"
