@@ -109,6 +109,13 @@ class TestSearchLots:
         with pytest.raises(SourceConfigError):
             source.search_lots(SearchFilters(price_min=1_000_000_000))
 
+    def test_price_min_greater_than_max_rejected(self) -> None:
+        source, _, _ = make_source([json_response(load_sample("search_empty.json"))])
+        with pytest.raises(SourceConfigError):
+            source.search_lots(
+                SearchFilters(price_min=2_000_000_000, price_max=1_000_000_000)
+            )
+
     def test_price_range_sent_as_strings(self) -> None:
         import json as json_module
 
@@ -150,79 +157,154 @@ class TestGetLot:
 
 class TestListCollections:
     def test_success(self) -> None:
+        """Живая форма элемента: name, image_url, stats {count, floor}, id."""
         source, recording, _ = make_source(
             [json_response(load_sample("collections.json"))]
         )
         collections = source.list_collections()
         assert [c.name for c in collections] == [
-            "Desk Calendar",
+            "Evil Eye",
+            "Tama Gadget",
             "Lol Pop",
-            "Ice Cream",
         ]
-        assert collections[1].gifts_count == 500000
+        evil_eye = collections[0]
+        # thumbnail_url берётся из image_url, gifts_count — из stats.count.
+        assert evil_eye.thumbnail_url == "https://cdn.example/collections/evil-eye.png"
+        assert evil_eye.gifts_count == 1758
+        # floor_nano — строго из строки stats.floor, целыми нанотонами.
+        assert evil_eye.floor_nano == 15_000_000_000
+        assert type(evil_eye.floor_nano) is int
         assert recording.requests[0].url.path == "/api/v1/collections"
+
+    def test_garbage_floor_raises(self) -> None:
+        data = load_sample("collections.json")
+        data[0]["stats"]["floor"] = "15.5"
+        source, _, _ = make_source([json_response(data)])
+        with pytest.raises(SourceParseError, match="floor"):
+            source.list_collections()
 
 
 class TestCollectionAttributes:
     def test_success(self) -> None:
+        """Живая форма: {"collection": {...}, "attributes": {models, backdrops, symbols}}."""
         source, recording, _ = make_source(
             [json_response(load_sample("collection_attributes.json"))]
         )
-        attrs = source.get_collection_attributes("Lol Pop")
-        assert attrs.name == "Lol Pop"
-        assert Attribute(name="Lol Pop", rarity_per_mille=30) in attrs.models
-        assert Attribute(name="Pure Gold", rarity_per_mille=10) in attrs.backdrops
-        assert Attribute(name="Star", rarity_per_mille=8) in attrs.symbols
+        attrs = source.get_collection_attributes("Tama Gadget")
+        assert attrs.name == "Tama Gadget"
+        assert Attribute(name="Icy Zebra", rarity_per_mille=11) in attrs.models
+        assert Attribute(name="Vivid Sky", rarity_per_mille=15) in attrs.models
+        assert Attribute(name="Pacific Cyan", rarity_per_mille=10) in attrs.backdrops
+        assert Attribute(name="Bascinet", rarity_per_mille=4) in attrs.symbols
         # Имя коллекции с пробелом закодировано в пути (проверяем «сырой» путь).
-        assert recording.requests[0].url.raw_path == b"/api/v1/collections/Lol%20Pop"
+        assert (
+            recording.requests[0].url.raw_path
+            == b"/api/v1/collections/Tama%20Gadget"
+        )
+
+    def test_missing_attributes_object_raises(self) -> None:
+        """Если объекта attributes нет — ошибка формата, а не пустые списки молча."""
+        data = load_sample("collection_attributes.json")
+        del data["attributes"]
+        source, _, _ = make_source([json_response(data)])
+        with pytest.raises(SourceParseError, match="attributes"):
+            source.get_collection_attributes("Tama Gadget")
+
+    def test_attributes_not_dict_raises(self) -> None:
+        data = load_sample("collection_attributes.json")
+        data["attributes"] = []
+        source, _, _ = make_source([json_response(data)])
+        with pytest.raises(SourceParseError, match="attributes"):
+            source.get_collection_attributes("Tama Gadget")
 
 
 class TestBestBuyOrder:
     def test_success_with_top(self) -> None:
+        """Живая форма ответа: top с marketplace/collection/price/price_min/...,
+        levels с price/orders/available/marketplaces (поля quantity в API нет)."""
         import json as json_module
 
         source, recording, _ = make_source(
             [json_response(load_sample("bid_orders_top.json"))]
         )
         result = source.get_best_buy_order(
-            "Lol Pop", model="Lol Pop", markets=["MRKT", "THERMOS"], depth=3
+            "Tama Gadget", model="Vivid Sky", markets=["MRKT", "THERMOS"], depth=3
         )
         assert result.top is not None
-        assert result.top.price_nano == 7_500_000_000
+        assert result.top.price_nano == 7_850_100_000
         assert type(result.top.price_nano) is int
+        assert result.top.marketplace == "MRKT"
+        assert result.top.collection == "Tama Gadget"
+        assert result.top.external_id == "9a48b2e5-461a-497d-a10d-242c0cb8b432"
+        assert result.top.price_min_nano == 500_000_000
+        assert result.top.available == 9
+        assert result.top.is_transferable is True
+        assert result.top.created_at == "2026-12-29T10:36:21.626454Z"
+        assert result.top.expires_at == "2027-01-05T10:36:21.626454Z"
+        # В живом ответе top пришёл БЕЗ model/backdrop/symbol — значит,
+        # это заявка на всю коллекцию (важно для сравнения цен в задаче 5).
+        assert result.top.model is None
+        assert result.top.backdrop is None
+        assert result.top.symbol is None
+
         assert [lvl.price_nano for lvl in result.levels] == [
-            7_500_000_000,
-            7_400_000_000,
-            7_250_000_000,
+            7_850_100_000,
+            7_826_600_000,
+            7_810_000_000,
         ]
+        first_level = result.levels[0]
+        assert first_level.orders == 1
+        assert first_level.available == 9
+        assert first_level.marketplaces == ["MRKT"]
+        assert result.levels[1].available == 63
 
         request = recording.requests[0]
         assert request.url.path == "/api/v1/bid-orders/top"
         body = json_module.loads(request.content)
-        assert body["gift"] == {"collection": "Lol Pop", "model": "Lol Pop"}
+        assert body["gift"] == {"collection": "Tama Gadget", "model": "Vivid Sky"}
         assert body["depth"] == 3
         assert body["markets"] == ["MRKT", "THERMOS"]
+
+    def test_top_with_model_is_kept(self) -> None:
+        """Если top пришёл с моделью — поле сохраняется (заявка на конкретную модель)."""
+        data = load_sample("bid_orders_top.json")
+        data["top"]["model"] = "Vivid Sky"
+        source, _, _ = make_source([json_response(data)])
+        result = source.get_best_buy_order("Tama Gadget", model="Vivid Sky")
+        assert result.top is not None
+        assert result.top.model == "Vivid Sky"
 
     def test_no_top_field(self) -> None:
         """Поле top необязательное: при пустом списке заявок его может не быть."""
         source, _, _ = make_source(
             [json_response(load_sample("bid_orders_no_top.json"))]
         )
-        result = source.get_best_buy_order("Lol Pop")
+        result = source.get_best_buy_order("Tama Gadget")
         assert result.top is None
         assert result.levels == []
 
     def test_depth_out_of_range(self) -> None:
         source, _, _ = make_source([json_response({"levels": []})])
         with pytest.raises(SourceConfigError):
-            source.get_best_buy_order("Lol Pop", depth=11)
+            source.get_best_buy_order("Tama Gadget", depth=11)
         with pytest.raises(SourceConfigError):
-            source.get_best_buy_order("Lol Pop", depth=0)
+            source.get_best_buy_order("Tama Gadget", depth=0)
+
+    def test_depth_bool_rejected(self) -> None:
+        """True/False — не допустимая глубина, хотя в Python bool «похож» на int."""
+        source, _, _ = make_source([json_response({"levels": []})])
+        with pytest.raises(SourceConfigError):
+            source.get_best_buy_order("Tama Gadget", depth=True)
+
+    def test_depth_non_int_rejected(self) -> None:
+        source, _, _ = make_source([json_response({"levels": []})])
+        with pytest.raises(SourceConfigError):
+            source.get_best_buy_order("Tama Gadget", depth=1.5)  # type: ignore[arg-type]
 
     def test_missing_levels_raises(self) -> None:
         source, _, _ = make_source([json_response({"top": {"price": "1"}})])
         with pytest.raises(SourceParseError, match="levels"):
-            source.get_best_buy_order("Lol Pop")
+            source.get_best_buy_order("Tama Gadget")
 
 
 # ---------------------------------------------------------------------------
@@ -267,6 +349,46 @@ class TestErrors:
         # Перед каждым повтором пауза не меньше Retry-After = 7 секунд.
         assert len(clock.sleeps) == 2
         assert all(pause >= 7.0 for pause in clock.sleeps)
+
+    def test_retry_after_nan_inf_negative_ignored(self) -> None:
+        """Мусор в Retry-After (NaN, inf, отрицательное) не берётся в паузу."""
+        import math
+
+        for bad_value in ["NaN", "inf", "-5"]:
+            clock = FakeClock()
+            source, _, _ = make_source(
+                [
+                    httpx.Response(
+                        429, text="too many", headers={"Retry-After": bad_value}
+                    ),
+                    json_response(load_sample("collections.json")),
+                ],
+                clock=clock,
+            )
+            collections = source.list_collections()
+            assert len(collections) == 3
+            # Пауза перед повтором всё равно была (обычная растущая),
+            # но конечная и неотрицательная — мусор из заголовка не попал.
+            assert clock.sleeps, f"нет паузы перед повтором при Retry-After={bad_value}"
+            assert all(
+                math.isfinite(pause) and 0 <= pause <= 60 for pause in clock.sleeps
+            ), f"мусор из Retry-After={bad_value} попал в паузу: {clock.sleeps}"
+
+    def test_retry_after_capped_at_reasonable_maximum(self) -> None:
+        """Слишком большой Retry-After ограничивается потолком 300 секунд."""
+        clock = FakeClock()
+        source, _, _ = make_source(
+            [
+                httpx.Response(
+                    429, text="too many", headers={"Retry-After": "100000"}
+                ),
+                json_response(load_sample("collections.json")),
+            ],
+            clock=clock,
+        )
+        source.list_collections()
+        assert clock.sleeps
+        assert max(clock.sleeps) <= 300.0
 
     def test_429_then_success(self) -> None:
         source, recording, _ = make_source(

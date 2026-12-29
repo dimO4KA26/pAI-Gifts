@@ -22,7 +22,7 @@ def parse_nanotons_strict(value: Any) -> int:
     """Разобрать цену в целые нанотоны (int).
 
     Поддерживаются:
-      - уже целое int (пропускается как есть);
+      - уже целое неотрицательное int (пропускается как есть);
       - строка из цифр, возможно с подчёркиваниями-разделителями ("7650000000",
         "7_650_000_000") -> int.
 
@@ -35,6 +35,10 @@ def parse_nanotons_strict(value: Any) -> int:
     if isinstance(value, bool):
         raise SourceParseError(f"цена не может быть логическим значением: {value!r}")
     if isinstance(value, int):
+        if value < 0:
+            raise SourceParseError(
+                f"цена не может быть отрицательной (нанотоны >= 0): {value!r}"
+            )
         return value
     if isinstance(value, str):
         text = value.strip().replace("_", "")

@@ -58,11 +58,17 @@ class Lot:
 
 @dataclass(frozen=True)
 class Collection:
-    """Одна коллекция подарков (для подсказок фильтров)."""
+    """Одна коллекция подарков (для подсказок фильтров).
+
+    По живому ответу Thermos: name, image_url (сюда кладётся в thumbnail_url),
+    stats.count (сюда — в gifts_count) и stats.floor — минимальная цена
+    в нанотонах строкой (сюда — строго в floor_nano, int).
+    """
 
     name: str
     thumbnail_url: Optional[str] = None
     gifts_count: Optional[int] = None
+    floor_nano: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -79,11 +85,42 @@ class CollectionAttributes:
 class BuyOrderLevel:
     """Один уровень цены заявки на покупку.
 
-    price_nano — цена в целых нанотонах (обязательна). quantity — необязательна.
+    По живому ответу Thermos уровень выглядит так:
+    {"price": "7850100000", "orders": 1, "available": 9, "marketplaces": ["MRKT"]}.
+    Поля quantity в реальном API нет — есть available (сколько подарков готовы
+    купить по этой цене), orders (сколько заявок) и marketplaces (на каких
+    площадках стоят заявки этого уровня).
     """
 
     price_nano: int
-    quantity: Optional[int] = None
+    orders: Optional[int] = None
+    available: Optional[int] = None
+    marketplaces: Optional[list[str]] = None
+
+
+@dataclass(frozen=True)
+class BuyOrderTop:
+    """Самая верхняя (лучшая) заявка на покупку.
+
+    По живому ответу Thermos: external_id, marketplace, collection, price
+    (строка нанотонов), price_min, available, is_transferable, created_at,
+    expires_at. Поля model/backdrop/symbol необязательны: если их нет —
+    заявка на ВСЮ коллекцию, а не на конкретную модель/фон/символ
+    (важно для сравнения цен в задаче 5).
+    """
+
+    price_nano: int
+    marketplace: Optional[str] = None
+    collection: Optional[str] = None
+    model: Optional[str] = None
+    backdrop: Optional[str] = None
+    symbol: Optional[str] = None
+    external_id: Optional[str] = None
+    price_min_nano: Optional[int] = None
+    available: Optional[int] = None
+    is_transferable: Optional[bool] = None
+    created_at: Optional[str] = None
+    expires_at: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -96,7 +133,7 @@ class BuyOrderResult:
     """
 
     levels: list[BuyOrderLevel]
-    top: Optional[BuyOrderLevel] = None
+    top: Optional[BuyOrderTop] = None
 
 
 @dataclass(frozen=True)

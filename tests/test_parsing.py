@@ -50,6 +50,10 @@ class TestParseNanotonsStrict:
         with pytest.raises(SourceParseError):
             parse_nanotons_strict("-100")
 
+    def test_negative_int_rejected(self) -> None:
+        with pytest.raises(SourceParseError):
+            parse_nanotons_strict(-100)
+
     def test_exponent_rejected(self) -> None:
         with pytest.raises(SourceParseError):
             parse_nanotons_strict("1e9")

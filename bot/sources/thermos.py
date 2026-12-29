@@ -16,6 +16,7 @@ clock/sleep инжектируются для быстрых тестов (по 
 from __future__ import annotations
 
 import json
+import math
 import time
 from typing import Any, Callable, Optional
 from urllib.parse import quote
@@ -34,6 +35,7 @@ from .models import (
     Attribute,
     BuyOrderLevel,
     BuyOrderResult,
+    BuyOrderTop,
     Collection,
     CollectionAttributes,
     Lot,
@@ -55,6 +57,8 @@ DEFAULT_MIN_PAUSE_SECONDS = 1.0
 DEFAULT_BACKOFF_BASE_SECONDS = 1.0
 DEFAULT_COLLECTIONS_TTL_SECONDS = 300.0
 DEFAULT_ATTRIBUTES_TTL_SECONDS = 300.0
+# Потолок для заголовка Retry-After: больше этого не ждём (защита от мусора).
+RETRY_AFTER_MAX_SECONDS = 300.0
 USER_AGENT = "pai-gifts/0.1 (+https://github.com/dimO4KA26/pAI-Gifts)"
 
 
@@ -158,10 +162,15 @@ class ThermosSource(GiftSource):
             return None
         text = value.strip()
         try:
-            return float(text)
+            seconds = float(text)
         except ValueError:
             # Возможен HTTP-date — парсить не обязательно, игнорируем (вернём None).
             return None
+        # Защита от мусора в заголовке: NaN, бесконечность и отрицательные
+        # значения отклоняем, слишком большие — ограничиваем разумным потолком.
+        if not math.isfinite(seconds) or seconds < 0:
+            return None
+        return min(seconds, RETRY_AFTER_MAX_SECONDS)
 
     def _request(
         self, method: str, path: str, json_body: Optional[dict[str, Any]] = None
@@ -322,6 +331,11 @@ class ThermosSource(GiftSource):
                 raise SourceConfigError(
                     "для фильтра цены нужны обе границы сразу: price_min и price_max"
                 )
+            if filters.price_min > filters.price_max:
+                raise SourceConfigError(
+                    "нижняя граница цены больше верхней: "
+                    f"price_min={filters.price_min} > price_max={filters.price_max}"
+                )
             body["price_range"] = {
                 "min": str(filters.price_min),
                 "max": str(filters.price_max),
@@ -370,21 +384,37 @@ class ThermosSource(GiftSource):
             raise SourceParseError(
                 f"ответ списка коллекций не является списком: {type(data).__name__}"
             )
+        # Живой элемент списка (проверено ревьюером на реальном API):
+        # {"name": "Evil Eye", "image_url": "https://...",
+        #  "stats": {"count": 1758, "floor": "15000000000"}, "id": "..."}.
         result: list[Collection] = []
         for item in data:
             name = as_text(item.get("name") if isinstance(item, dict) else item)
             if not name:
                 raise SourceParseError("у коллекции нет обязательного имени")
-            thumbnail_url = (
-                as_text(item.get("thumbnail_url")) if isinstance(item, dict) else None
-            )
-            gifts_count = (
-                parse_int_lenient(item.get("gifts_count"))
-                if isinstance(item, dict)
-                else None
-            )
+            thumbnail_url: Optional[str] = None
+            gifts_count: Optional[int] = None
+            floor_nano: Optional[int] = None
+            if isinstance(item, dict):
+                thumbnail_url = as_text(item.get("image_url"))
+                stats = item.get("stats")
+                if isinstance(stats, dict):
+                    gifts_count = parse_int_lenient(stats.get("count"))
+                    floor_raw = stats.get("floor")
+                    if floor_raw is not None:
+                        try:
+                            floor_nano = parse_nanotons_strict(floor_raw)
+                        except SourceParseError as exc:
+                            raise SourceParseError(
+                                f"коллекция {name}: некорректный floor — {exc}"
+                            ) from exc
             result.append(
-                Collection(name=name, thumbnail_url=thumbnail_url, gifts_count=gifts_count)
+                Collection(
+                    name=name,
+                    thumbnail_url=thumbnail_url,
+                    gifts_count=gifts_count,
+                    floor_nano=floor_nano,
+                )
             )
         return result
 
@@ -408,16 +438,30 @@ class ThermosSource(GiftSource):
     def _parse_collection_attributes(
         data: Any, collection_name: str
     ) -> CollectionAttributes:
+        """Разобрать живой ответ GET /api/v1/collections/{collection_name}.
+
+        Реальная форма (проверено ревьюером на живом API):
+        {"collection": {...}, "attributes": {"models": [...], "backdrops": [...],
+        "symbols": [...]}} — списки атрибутов лежат внутри объекта attributes.
+        Если attributes отсутствует или не объект — это ошибка формата,
+        а не повод молча вернуть пустые списки.
+        """
         if not isinstance(data, dict):
             raise SourceParseError(
                 f"ответ атрибутов коллекции не является объектом JSON: "
                 f"{type(data).__name__}"
             )
+        attributes = data.get("attributes")
+        if not isinstance(attributes, dict):
+            raise SourceParseError(
+                "в ответе атрибутов коллекции нет обязательного объекта attributes "
+                f"(получено: {type(attributes).__name__})"
+            )
         return CollectionAttributes(
             name=collection_name,
-            models=ThermosSource._parse_attribute_list(data.get("models")),
-            backdrops=ThermosSource._parse_attribute_list(data.get("backdrops")),
-            symbols=ThermosSource._parse_attribute_list(data.get("symbols")),
+            models=ThermosSource._parse_attribute_list(attributes.get("models")),
+            backdrops=ThermosSource._parse_attribute_list(attributes.get("backdrops")),
+            symbols=ThermosSource._parse_attribute_list(attributes.get("symbols")),
         )
 
     @staticmethod
@@ -448,9 +492,14 @@ class ThermosSource(GiftSource):
             raise SourceConfigError(
                 "для лучшей заявки на покупку нужна коллекция"
             )
-        if not (1 <= depth <= 10):
+        if (
+            isinstance(depth, bool)
+            or not isinstance(depth, int)
+            or not (1 <= depth <= 10)
+        ):
             raise SourceConfigError(
-                f"глубина выборки depth должна быть от 1 до 10, получено {depth}"
+                f"глубина выборки depth должна быть целым числом от 1 до 10, "
+                f"получено {depth!r}"
             )
 
         gift: dict[str, Any] = {"collection": collection}
@@ -473,7 +522,7 @@ class ThermosSource(GiftSource):
 
         # Поле top необязательное — его может не быть при пустом списке заявок.
         top_raw = data.get("top")
-        top = self._parse_buy_order_level(top_raw) if top_raw is not None else None
+        top = self._parse_buy_order_top(top_raw) if top_raw is not None else None
 
         levels_raw = data.get("levels")
         if levels_raw is None:
@@ -493,6 +542,11 @@ class ThermosSource(GiftSource):
 
     @staticmethod
     def _parse_buy_order_level(value: Any) -> Optional[BuyOrderLevel]:
+        """Разобрать один уровень заявок.
+
+        Живая форма (проверено ревьюером): {"price": "7850100000", "orders": 1,
+        "available": 9, "marketplaces": ["MRKT"]}. Поля quantity в реальном API нет.
+        """
         if value is None:
             return None
         if not isinstance(value, dict):
@@ -503,8 +557,63 @@ class ThermosSource(GiftSource):
             price_nano = parse_nanotons_strict(value.get("price"))
         except SourceParseError as exc:
             raise SourceParseError(f"уровень заявки: {exc}") from exc
+        marketplaces: Optional[list[str]] = None
+        marketplaces_raw = value.get("marketplaces")
+        if isinstance(marketplaces_raw, list):
+            marketplaces = [
+                text
+                for text in (as_text(entry) for entry in marketplaces_raw)
+                if text
+            ]
         return BuyOrderLevel(
-            price_nano=price_nano, quantity=parse_int_lenient(value.get("quantity"))
+            price_nano=price_nano,
+            orders=parse_int_lenient(value.get("orders")),
+            available=parse_int_lenient(value.get("available")),
+            marketplaces=marketplaces,
+        )
+
+    @staticmethod
+    def _parse_buy_order_top(value: Any) -> BuyOrderTop:
+        """Разобрать верхнюю (лучшую) заявку.
+
+        Живая форма (проверено ревьюером): {"external_id": ..., "marketplace":
+        "MRKT", "collection": "Tama Gadget", "price": "7850100000",
+        "price_min": "500000000", "available": 9, "is_transferable": true,
+        "created_at": ..., "expires_at": ...}. Поля model/backdrop/symbol
+        необязательны: если их нет — заявка на всю коллекцию (это важно
+        для сравнения цен в задаче 5, поэтому поля сохраняются).
+        """
+        if not isinstance(value, dict):
+            raise SourceParseError(
+                f"верхняя заявка не является объектом JSON: {type(value).__name__}"
+            )
+        try:
+            price_nano = parse_nanotons_strict(value.get("price"))
+        except SourceParseError as exc:
+            raise SourceParseError(f"верхняя заявка: {exc}") from exc
+        price_min_nano: Optional[int] = None
+        price_min_raw = value.get("price_min")
+        if price_min_raw is not None:
+            try:
+                price_min_nano = parse_nanotons_strict(price_min_raw)
+            except SourceParseError as exc:
+                raise SourceParseError(f"верхняя заявка (price_min): {exc}") from exc
+        is_transferable = value.get("is_transferable")
+        if not isinstance(is_transferable, bool):
+            is_transferable = None
+        return BuyOrderTop(
+            price_nano=price_nano,
+            marketplace=as_text(value.get("marketplace")),
+            collection=as_text(value.get("collection")),
+            model=as_text(value.get("model")),
+            backdrop=as_text(value.get("backdrop")),
+            symbol=as_text(value.get("symbol")),
+            external_id=as_text(value.get("external_id")),
+            price_min_nano=price_min_nano,
+            available=parse_int_lenient(value.get("available")),
+            is_transferable=is_transferable,
+            created_at=as_text(value.get("created_at")),
+            expires_at=as_text(value.get("expires_at")),
         )
 
     # -- кэш ------------------------------------------------------------------------
