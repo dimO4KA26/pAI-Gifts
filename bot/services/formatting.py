@@ -1,0 +1,124 @@
+"""Форматирование ответов бота: выдача поиска, модели коллекции, лимит Telegram.
+
+Отвечает простым текстом (без Markdown), чтобы названия коллекций не ломали
+отправку. Всё, что длиннее лимита Telegram (4096 символов), безопасно
+обрезается. Цены печатаются целочисленным форматированием из нанотонов
+(без float) — см. bot/services/ton_units.py.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Optional
+
+from bot.services.ton_units import format_ton
+from bot.sources.models import CollectionAttributes, SearchResult
+
+# Сколько самых дешёвых лотов показываем в /search (и сколько запрашиваем).
+SEARCH_LIMIT = 10
+
+TELEGRAM_MAX_LENGTH = 4096
+_TRUNCATION_SUFFIX = "\n\n… (ответ обрезан под лимит Telegram)"
+
+_CACHE_NOTE = (
+    "ℹ️ Цены взяты из кэша поиска Thermos: это цены ВЫСТАВЛЕНИЯ лотов, "
+    "а не продаж; свежесть кэша не гарантирована."
+)
+
+_EMPTY_RESULT_TEXT = (
+    "Ничего не найдено: в кэше поиска Thermos нет лотов по этим условиям.\n"
+    "Попробуйте ослабить фильтры — убрать номер, фон, символ или маркет — "
+    "или поднять границу «до»."
+)
+
+
+def truncate_for_telegram(text: str, limit: int = TELEGRAM_MAX_LENGTH) -> str:
+    """Безопасно обрезать текст под лимит Telegram (4096 символов)."""
+    if len(text) <= limit:
+        return text
+    cut = limit - len(_TRUNCATION_SUFFIX)
+    if cut <= 0:
+        return text[:limit]
+    return text[:cut] + _TRUNCATION_SUFFIX
+
+
+def parse_unlock_date(value: Optional[str]) -> Optional[datetime]:
+    """Разобрать дату разблокировки (unlock_date) источника.
+
+    Неизвестный формат — None (ничего не выдумываем и не показываем).
+    Наивное время (без пояса) считаем UTC — так источник и отдаёт.
+    """
+    if not value:
+        return None
+    text = value.strip()
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def format_search_result(result: SearchResult, *, now: datetime) -> str:
+    """Готовый текст ответа на /search.
+
+    ``now`` — текущий момент (timezone-aware) для пометки unlock_date в
+    будущем; в тестах подставляется фиксированное время.
+    """
+    items = list(result.items)[:SEARCH_LIMIT]
+    if not items:
+        return _EMPTY_RESULT_TEXT
+
+    lines: list[str] = [
+        f"🔍 Найдено лотов: {result.count}. Показываю до {SEARCH_LIMIT} "
+        "самых дешёвых:",
+        _CACHE_NOTE,
+    ]
+    for index, lot in enumerate(items, start=1):
+        head = f"{index}. {lot.collection}"
+        if lot.number is not None:
+            head += f" #{lot.number}"
+        head += f" — {format_ton(lot.price_nano)} TON ({lot.marketplace})"
+        lines.append(head)
+
+        attrs: list[str] = []
+        if lot.model is not None:
+            attrs.append(f"модель: {lot.model.name}")
+        if lot.backdrop is not None:
+            attrs.append(f"фон: {lot.backdrop.name}")
+        if lot.symbol is not None:
+            attrs.append(f"символ: {lot.symbol.name}")
+        if attrs:
+            lines.append("   " + " · ".join(attrs))
+
+        unlock = parse_unlock_date(lot.unlock_date)
+        if unlock is not None and unlock > now:
+            lines.append(
+                f"   🔒 разблокируется {unlock.strftime('%Y-%m-%d %H:%M UTC')} "
+                "— сейчас заблокирован"
+            )
+
+    return truncate_for_telegram("\n".join(lines))
+
+
+def format_models(attributes: CollectionAttributes) -> str:
+    """Готовый текст ответа на /models: список моделей коллекции."""
+    models = attributes.models
+    if not models:
+        return (
+            f"В справочнике Thermos у коллекции «{attributes.name}» нет моделей "
+            "(список пуст). Проверьте название коллекции."
+        )
+    lines = [f"🧩 Модели коллекции «{attributes.name}» ({len(models)}):"]
+    for index, model in enumerate(models, start=1):
+        if model.rarity_per_mille is None:
+            lines.append(f"{index}. {model.name}")
+        else:
+            lines.append(f"{index}. {model.name} — редкость {model.rarity_per_mille}/1000")
+    example = models[0].name
+    lines.append(
+        f"Подсказка: используйте названия в /search, например: "
+        f"/search {attributes.name}; модель={example}"
+    )
+    return truncate_for_telegram("\n".join(lines))
