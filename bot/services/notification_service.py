@@ -1,0 +1,275 @@
+"""Планировщик уведомлений владельцу (задача 8), без aiogram и сети.
+
+Сервис синхронный: его вызывает фоновый worker. Он сам сериализует циклы,
+перепроверяет каждый новый лот через GET, соблюдает часовой лимит и отмечает
+успешную отправку в SQLite. Первая проверка фильтра только индексирует лоты.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Callable, Optional, Protocol
+
+from bot.services.common import NowProvider, utc_now
+from bot.services.filter_service import (
+    FilterService,
+    _matches_filter,
+)
+from bot.services.links import Button, Reply
+from bot.services.ton_units import format_ton
+from bot.sources.exceptions import SourceError
+from bot.storage.database import FilterStorage, SavedFilter
+
+logger = logging.getLogger(__name__)
+
+MSK = timezone(timedelta(hours=3))
+MAX_PAGES = 5
+PER_PAGE = 20
+SOURCE_FAILURE_THRESHOLD = 3
+DISCLAIMER = (
+    "Разница между ценами выставления, до вычета комиссий. "
+    "История продаж не учтена, выгода не гарантирована"
+)
+
+
+class NotificationSender(Protocol):
+    def send(self, text: str, buttons: tuple[Button, ...]) -> bool: ...
+
+
+@dataclass(frozen=True)
+class NotificationSettings:
+    interval_seconds: float = 60.0
+    max_per_hour: int = 10
+
+
+class NotificationService:
+    def __init__(
+        self,
+        source,
+        storage: FilterStorage,
+        sender: Optional[NotificationSender] = None,
+        *,
+        settings: NotificationSettings = NotificationSettings(),
+        now_provider: NowProvider = utc_now,
+        owner_id: int = 0,
+    ) -> None:
+        self._owner_id = owner_id
+        if settings.interval_seconds <= 0:
+            raise ValueError("CHECK_INTERVAL_SECONDS должен быть больше 0")
+        if settings.max_per_hour <= 0:
+            raise ValueError("MAX_NOTIFICATIONS_PER_HOUR должен быть больше 0")
+        self._source = source
+        self._storage = storage
+        self._sender = sender
+        self._settings = settings
+        self._now = now_provider
+        self._filters = FilterService(source, storage, now_provider=now_provider)
+        self._cycle_lock = threading.Lock()
+        self._paused = False
+        self._last_success: Optional[datetime] = None
+        self._last_error: Optional[str] = None
+        self._consecutive_failures = 0
+        self._failure_warning_sent = False
+
+    @property
+    def owner_id(self) -> int:
+        return self._owner_id
+
+    def attach_sender(self, sender) -> None:
+        self._sender = sender
+
+    @property
+    def interval_seconds(self) -> float:
+        return self._settings.interval_seconds
+
+    def run_cycle(self) -> int:
+        """Один цикл; при наложении возвращает 0. Возвращает число отправленных."""
+        if not self._cycle_lock.acquire(blocking=False):
+            logger.warning("цикл уведомлений уже выполняется; пропуск")
+            return 0
+        try:
+            if self._paused:
+                return 0
+            try:
+                filters = self._storage.list_filters()
+                sent = 0
+                for saved in filters:
+                    sent += self._check_filter(saved)
+                self._consecutive_failures = 0
+                self._failure_warning_sent = False
+                self._last_success = self._now()
+                self._last_error = None
+                return sent
+            except SourceError as exc:
+                self._last_error = str(exc)
+                self._consecutive_failures += 1
+                logger.exception("сбой цикла уведомлений: %s", exc)
+                self._warn_on_long_failure()
+                return 0
+            except Exception as exc:
+                self._last_error = str(exc)
+                self._consecutive_failures += 1
+                logger.exception("неожиданная ошибка цикла уведомлений")
+                self._warn_on_long_failure()
+                return 0
+        finally:
+            self._cycle_lock.release()
+
+    def _check_filter(self, saved: SavedFilter) -> int:
+        lots = self._filters._load_lots(saved)  # noqa: SLF001 — общий отбор
+        matched = [lot for lot in lots if _matches_filter(lot, saved)]
+        if not self._storage.is_filter_initialized(saved.id):
+            self._storage.initialize_filter(
+                saved.id,
+                [(lot.marketplace, lot.external_id, lot.price_nano) for lot in matched],
+            )
+            return 0
+
+        sent = 0
+        for deal in self._find_unseen_deals(saved, matched):
+            if self._storage.is_sent(
+                deal.subject.marketplace, deal.subject.external_id, deal.subject.price_nano
+            ):
+                continue
+            try:
+                fresh = self._source.get_lot(deal.subject.marketplace, deal.subject.external_id)
+            except SourceError as exc:
+                logger.info("лот %s не отправлен: перепроверка не удалась: %s", deal.subject.external_id, exc)
+                continue
+            if fresh.price_nano != deal.subject.price_nano:
+                logger.info(
+                    "лот %s не отправлен: цена изменилась %s -> %s",
+                    deal.subject.external_id,
+                    deal.subject.price_nano,
+                    fresh.price_nano,
+                )
+                continue
+            if self._storage.count_sent_since(int(self._now().timestamp()) - 3600) >= self._settings.max_per_hour:
+                logger.info("лимит уведомлений в час достигнут; лот не отмечен отправленным")
+                continue
+            reply = self._format(deal, self._now())
+            if not self._sender.send(reply.text, reply.buttons):
+                logger.warning("Telegram не принял уведомление; лот не отмечен отправленным")
+                continue
+            self._storage.mark_sent(
+                marketplace=deal.subject.marketplace,
+                external_id=deal.subject.external_id,
+                price_nano=deal.subject.price_nano,
+                sent_at_epoch=int(self._now().timestamp()),
+            )
+            sent += 1
+        return sent
+
+    def _find_unseen_deals(self, saved: SavedFilter, matched: list):
+        from bot.services.filter_service import FilterDeal, _group_key
+
+        group_by_backdrop = saved.backdrop is not None
+        groups = {}
+        for lot in matched:
+            groups.setdefault(_group_key(lot, group_by_backdrop=group_by_backdrop), []).append(lot)
+        result = []
+        for group in groups.values():
+            if len(group) < 2:
+                continue
+            subject, next_lot = group[0], group[1]
+            if subject.price_nano == next_lot.price_nano:
+                continue
+            difference = (Decimal(next_lot.price_nano - subject.price_nano) * 100) / Decimal(next_lot.price_nano)
+            if difference < saved.min_diff_percent:
+                continue
+            if saved.max_price_nano is not None and subject.price_nano > saved.max_price_nano:
+                continue
+            if not self._storage.is_new_lot(subject.marketplace, subject.external_id, subject.price_nano):
+                continue
+            result.append(FilterDeal(saved, subject, next_lot, difference))
+        return result
+
+    def _format(self, deal, now: datetime) -> Reply:
+        lot = deal.subject
+        try:
+            collections = self._source.list_collections()
+            floor = next((c.floor_nano for c in collections if c.name.casefold() == lot.collection.casefold()), None)
+        except SourceError as exc:
+            logger.warning("floor недоступен: %s", exc)
+            floor = None
+        floor_text = f"{format_ton(floor)} TON" if floor is not None else "неизвестен"
+        bid_text = "заявки недоступны"
+        try:
+            order = self._source.get_best_buy_order(
+                lot.collection,
+                lot.model.name if lot.model else None,
+                lot.backdrop.name if lot.backdrop else None,
+                lot.symbol.name if lot.symbol else None,
+                depth=1,
+            )
+            top = order.top
+            if top is None:
+                bid_text = "нет"
+            else:
+                scope = "на всю коллекцию" if not any((top.model, top.backdrop, top.symbol)) else (
+                    "модель=" + (top.model or "—") + ", фон=" + (top.backdrop or "—")
+                )
+                bid_text = f"{format_ton(top.price_nano)} TON ({scope})"
+        except SourceError as exc:
+            logger.warning("заявка недоступна: %s", exc)
+        msk = now.astimezone(MSK).strftime("%Y-%m-%d %H:%M:%S")
+        text = (
+            "🔔 Выгодный лот\n"
+            f"Подарок: {lot.collection} #{lot.number if lot.number is not None else '—'}\n"
+            f"Модель: {lot.model.name if lot.model else '—'}\n"
+            f"Фон: {lot.backdrop.name if lot.backdrop else '—'}\n"
+            f"Маркет: {lot.marketplace}\n"
+            f"Время обнаружения (МСК): {msk}\n"
+            f"Цена: {format_ton(lot.price_nano)} TON\n"
+            f"Следующий похожий: {format_ton(deal.next_lot.price_nano)} TON\n"
+            f"Разница: {deal.difference_text}%\n"
+            f"Floor коллекции: {floor_text}\n"
+            f"Лучшая заявка на покупку: {bid_text}\n"
+            f"⚠️ {DISCLAIMER}"
+        )
+        from bot.services.links import lot_button
+        button = lot_button(lot)
+        return Reply(text=text, buttons=(button,) if button else ())
+
+    def _warn_on_long_failure(self) -> None:
+        if self._consecutive_failures >= SOURCE_FAILURE_THRESHOLD and not self._failure_warning_sent:
+            if self._sender.send(
+                f"⚠️ Thermos не отвечает {SOURCE_FAILURE_THRESHOLD} цикла подряд. "
+                f"Последняя ошибка: {self._last_error}", ()
+            ):
+                self._failure_warning_sent = True
+
+    def pause(self) -> str:
+        self._paused = True
+        return "Автоматическая проверка поставлена на паузу."
+
+    def resume(self) -> str:
+        self._paused = False
+        return "Автоматическая проверка возобновлена."
+
+    def status(self) -> str:
+        last = self._last_success.astimezone(MSK).strftime("%Y-%m-%d %H:%M:%S МСК") if self._last_success else "ещё не было"
+        sent = self._storage.count_sent_since(int(self._now().timestamp()) - 3600)
+        return (
+            "Состояние уведомлений:\n"
+            f"Пауза: {'да' if self._paused else 'нет'}\n"
+            f"Последняя удачная проверка: {last}\n"
+            f"Последняя ошибка: {self._last_error or 'нет'}\n"
+            f"Отправлено за последний час: {sent} из {self._settings.max_per_hour}"
+        )
+
+    def test_reply(self) -> Reply:
+        text = (
+            "ТЕСТОВОЕ уведомление — данные условные\n"
+            "ТЕСТ — данные условные\n"
+            "Подарок: Xmas Stocking #123\nМодель: Snow\nФон: Red\nМаркет: MRKT\n"
+            f"Время обнаружения (МСК): {self._now().astimezone(MSK).strftime('%Y-%m-%d %H:%M:%S')}\n"
+            "Цена: 7.65 TON\nСледующий похожий: 8.5 TON\nРазница: 10%\n"
+            "Floor коллекции: 8 TON\nЛучшая заявка на покупку: 7.9 TON (на всю коллекцию)\n"
+            f"⚠️ {DISCLAIMER}"
+        )
+        return Reply(text=text)

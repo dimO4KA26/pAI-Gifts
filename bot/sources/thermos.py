@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import math
 import time
+import threading
 from typing import Any, Callable, Optional
 from urllib.parse import quote
 
@@ -88,6 +89,8 @@ class ThermosSource(GiftSource):
         self._min_pause_seconds = min_pause_seconds
         self._backoff_base_seconds = backoff_base_seconds
         self._clock = clock if clock is not None else time.monotonic
+        self._request_lock = threading.Lock()
+        self._cache_lock = threading.Lock()
         self._sleep = sleep if sleep is not None else time.sleep
 
         if client is not None:
@@ -137,23 +140,24 @@ class ThermosSource(GiftSource):
 
     def _wait_before_request(self, retry_after: Optional[float], attempt: int) -> None:
         """Выдержать паузу между запросами (и растущую при повторе/Retry-After)."""
-        now = self._clock()
-        if self._last_request_at is None:
-            self._last_request_at = now
-            return
+        with self._request_lock:
+            now = self._clock()
+            if self._last_request_at is None:
+                self._last_request_at = now
+                return
 
-        wait = self._min_pause_seconds
-        if retry_after is not None:
-            wait = max(wait, retry_after)
-        if attempt > 0:
-            # Растущая пауза: base * 2^(attempt-1).
-            wait = max(wait, self._backoff_base_seconds * (2 ** (attempt - 1)))
+            wait = self._min_pause_seconds
+            if retry_after is not None:
+                wait = max(wait, retry_after)
+            if attempt > 0:
+                # Растущая пауза: base * 2^(attempt-1).
+                wait = max(wait, self._backoff_base_seconds * (2 ** (attempt - 1)))
 
-        elapsed = now - self._last_request_at
-        remaining = wait - elapsed
-        if remaining > 0:
-            self._sleep(remaining)
-        self._last_request_at = self._clock()
+            elapsed = now - self._last_request_at
+            remaining = wait - elapsed
+            if remaining > 0:
+                self._sleep(remaining)
+            self._last_request_at = self._clock()
 
     @staticmethod
     def _parse_retry_after(response: httpx.Response) -> Optional[float]:
@@ -362,12 +366,14 @@ class ThermosSource(GiftSource):
         return self._parse_lot(gift)
 
     def list_collections(self) -> list[Collection]:
-        cached, stored_at = self._collections_cache
-        if cached is not None and self._is_fresh(stored_at, self._collections_ttl):
-            return cached
+        with self._cache_lock:
+            cached, stored_at = self._collections_cache
+            if cached is not None and self._is_fresh(stored_at, self._collections_ttl):
+                return cached
         data = self._request_json("GET", "/api/v1/collections")
         collections = self._parse_collections(data)
-        self._collections_cache = (collections, self._clock())
+        with self._cache_lock:
+            self._collections_cache = (collections, self._clock())
         return collections
 
     def _parse_collections(self, data: Any) -> list[Collection]:
@@ -422,16 +428,18 @@ class ThermosSource(GiftSource):
         if not collection_name:
             raise SourceConfigError("для атрибутов коллекции нужно её имя")
         cache_key = collection_name.lower()
-        cached_entry = self._attributes_cache.get(cache_key)
-        if cached_entry is not None and self._is_fresh(
-            cached_entry[1], self._attributes_ttl
-        ):
-            return cached_entry[0]
+        with self._cache_lock:
+            cached_entry = self._attributes_cache.get(cache_key)
+            if cached_entry is not None and self._is_fresh(
+                cached_entry[1], self._attributes_ttl
+            ):
+                return cached_entry[0]
 
         path = "/api/v1/collections/" + quote(collection_name, safe="")
         data = self._request_json("GET", path)
         attrs = self._parse_collection_attributes(data, collection_name)
-        self._attributes_cache[cache_key] = (attrs, self._clock())
+        with self._cache_lock:
+            self._attributes_cache[cache_key] = (attrs, self._clock())
         return attrs
 
     @staticmethod

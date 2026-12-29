@@ -91,6 +91,7 @@ def main() -> int:
 
     from bot.services.access import AccessPolicy
     from bot.services.filter_service import FilterService
+    from bot.services.notification_service import NotificationService, NotificationSettings
     from bot.services.gift_service import GiftService
     from bot.services.message_router import MessageRouter
     from bot.sources.thermos import ThermosSource
@@ -107,10 +108,24 @@ def main() -> int:
             "ВНИМАНИЕ: OWNER_ID в .env задан, но это не число — бот работает "
             "в режиме настройки (на /start покажет ваш ID)."
         )
+    filter_service = FilterService(source, storage)
+    interval = float(os.getenv("CHECK_INTERVAL_SECONDS") or "60")
+    max_hour = int(os.getenv("MAX_NOTIFICATIONS_PER_HOUR") or "10")
+    if interval <= 0 or max_hour <= 0:
+        print("ВНИМАНИЕ: интервал и лимит уведомлений должны быть больше 0; фоновый цикл не запущен.")
+        notifications = None
+    elif access.owner_id is None:
+        notifications = None
+    else:
+        notifications = NotificationService(
+            source, storage, None, settings=NotificationSettings(interval, max_hour),
+            owner_id=access.owner_id,
+        )
     router_service = MessageRouter(
         access=access,
         gift_service=GiftService(source),
-        filter_service=FilterService(source, storage),
+        filter_service=filter_service,
+        notification_service=notifications,
     )
 
     try:

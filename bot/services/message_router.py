@@ -18,6 +18,7 @@ from bot.services.filter_service import FilterService
 from bot.services.formatting import TELEGRAM_MAX_LENGTH, truncate_for_telegram
 from bot.services.gift_service import GiftService
 from bot.services.links import Reply
+from bot.services.notification_service import NotificationService
 from bot.services.texts import (
     DENIAL_TEXT,
     FILTERS_UNAVAILABLE_TEXT,
@@ -54,12 +55,14 @@ class MessageRouter:
         access: AccessPolicy,
         gift_service: GiftService,
         filter_service: Optional[FilterService] = None,
+        notification_service: Optional[NotificationService] = None,
     ) -> None:
         self._access = access
         self._gift = gift_service
         # Необязателен ради обратной совместимости: без него команды
         # фильтров отвечают честным «недоступны», остальные работают как раньше.
         self._filters = filter_service
+        self._notifications = notification_service
 
     def handle_message(self, text: Optional[str], user_id: int) -> str:
         """Готовый текст ответа на сообщение (обратная совместимость).
@@ -97,6 +100,17 @@ class MessageRouter:
             return self._with_buttons(self._gift.deal_reply(args))
         if command == "models":
             return Reply(text=truncate_for_telegram(self._gift.models(args)))
+        if command in ("pause", "resume", "status", "test"):
+            if self._notifications is None:
+                return Reply(text=truncate_for_telegram(FILTERS_UNAVAILABLE_TEXT))
+            if command == "pause":
+                return Reply(text=truncate_for_telegram(self._notifications.pause()))
+            if command == "resume":
+                return Reply(text=truncate_for_telegram(self._notifications.resume()))
+            if command == "status":
+                return Reply(text=truncate_for_telegram(self._notifications.status()))
+            reply = self._notifications.test_reply()
+            return Reply(text=truncate_for_telegram(reply.text), buttons=reply.buttons)
         if command in ("add", "filters", "delete", "check"):
             if self._filters is None:
                 return Reply(text=truncate_for_telegram(FILTERS_UNAVAILABLE_TEXT))
