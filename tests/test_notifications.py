@@ -301,3 +301,95 @@ def test_telegram_retry_after_is_respected_with_finite_retries():
     sender = TelegramNotificationSender(bot, OWNER, asyncio.new_event_loop(), max_retries=2)
     assert asyncio.run(sender._send("привет", ())) is False
     assert bot.calls == 3
+
+
+def test_hour_limit_prevents_extra_get_requests(tmp_path):
+    cheap, expensive = pair()
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking", model="Snow")
+    sender = FakeSender()
+    svc = service(source_for([cheap, expensive]), db, sender, limit=1)
+    svc.run_cycle()
+    newer, next_new = pair("newer", 6_000_000_000, number=2)
+    src = source_for([newer, cheap, expensive, next_new])
+    replace_source(svc, src)
+    db.mark_sent(marketplace="OTHER", external_id="old", price_nano=1, sent_at_epoch=int(NOW.timestamp()))
+    assert svc.run_cycle() == 0
+    assert src.get_lot_calls == []
+
+
+def test_missing_sender_does_not_raise(tmp_path):
+    cheap, expensive = pair()
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking", model="Snow")
+    svc = NotificationService(source_for([cheap, expensive]), db, None, settings=NotificationSettings(60, 10), now_provider=lambda: NOW, owner_id=OWNER)
+    assert svc.run_cycle() == 0  # первичная индексация
+    newer, next_new = pair("newer", 6_000_000_000, number=2)
+    replace_source(svc, source_for([newer, cheap, expensive, next_new]))
+    assert svc.run_cycle() == 0
+
+
+def test_one_filter_failure_does_not_stop_other_filters(tmp_path):
+    cheap, expensive = pair()
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking", model="Snow")
+    db.add_filter("Other Collection")
+    sender = FakeSender()
+
+    class MixedSource(FakeGiftSource):
+        def search_lots(self, filters):
+            if filters.collection == "Xmas Stocking":
+                raise SourceNetworkError("первый фильтр недоступен")
+            return super().search_lots(filters)
+
+    src = MixedSource(search_result=SearchResult([cheap, expensive], 2, 1, 1))
+    svc = service(src, db, sender)
+    assert svc.run_cycle() == 0
+    assert db.is_filter_initialized(2)
+    assert svc._last_error is not None
+
+
+def test_bid_scope_marks_mismatched_attributes(tmp_path):
+    cheap, expensive = pair()
+    bid = BuyOrderResult(levels=[], top=BuyOrderTop(price_nano=6_500_000_000, model="Ice", symbol="Star"))
+    db = storage(tmp_path)
+    sender = FakeSender()
+    svc = service(source_for([cheap, expensive], bid=bid), db, sender)
+    saved = db.add_filter("Xmas Stocking", model="Snow")
+    db.initialize_filter(saved.id, [(cheap.marketplace, cheap.external_id, cheap.price_nano), (expensive.marketplace, expensive.external_id, expensive.price_nano)])
+    newer, next_new = pair("newer", 6_000_000_000, number=2)
+    deal = svc._find_unseen_deals(saved, [newer, cheap, expensive, next_new])[0]
+    text = svc._format(deal, NOW).text
+    assert "модель=Ice" in text
+    assert "символ=Star" in text
+    assert "НЕ совпадает с лотом" in text
+
+
+def test_retry_after_wait_is_capped(monkeypatch):
+    import asyncio
+
+    from aiogram.exceptions import TelegramRetryAfter
+
+    from bot.telegram.sender import TelegramNotificationSender
+
+    slept = []
+
+    async def fake_sleep(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    class FakeBot:
+        def __init__(self):
+            self.calls = 0
+
+        async def send_message(self, chat_id, text, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise TelegramRetryAfter(object(), "flood", retry_after=1000)
+            return True
+
+    bot = FakeBot()
+    sender = TelegramNotificationSender(bot, OWNER, asyncio.new_event_loop(), max_retries=1)
+    assert asyncio.run(sender._send("текст", ())) is True
+    assert slept == [300.0]

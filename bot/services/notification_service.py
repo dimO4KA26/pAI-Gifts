@@ -97,19 +97,27 @@ class NotificationService:
             try:
                 filters = self._storage.list_filters()
                 sent = 0
+                cycle_errors: list[str] = []
                 for saved in filters:
-                    sent += self._check_filter(saved)
+                    try:
+                        sent += self._check_filter(saved)
+                    except SourceError as exc:
+                        # Сбой одного фильтра не должен отменять проверку остальных.
+                        cycle_errors.append(f"фильтр {saved.id}: {exc}")
+                        logger.exception("сбой проверки фильтра %s: %s", saved.id, exc)
+                    except Exception as exc:
+                        cycle_errors.append(f"фильтр {saved.id}: {exc}")
+                        logger.exception("неожиданная ошибка проверки фильтра %s", saved.id)
+                if cycle_errors:
+                    self._last_error = "; ".join(cycle_errors)
+                    self._consecutive_failures += 1
+                    self._warn_on_long_failure()
+                    return sent
                 self._consecutive_failures = 0
                 self._failure_warning_sent = False
                 self._last_success = self._now()
                 self._last_error = None
                 return sent
-            except SourceError as exc:
-                self._last_error = str(exc)
-                self._consecutive_failures += 1
-                logger.exception("сбой цикла уведомлений: %s", exc)
-                self._warn_on_long_failure()
-                return 0
             except Exception as exc:
                 self._last_error = str(exc)
                 self._consecutive_failures += 1
@@ -131,10 +139,16 @@ class NotificationService:
 
         sent = 0
         for deal in self._find_unseen_deals(saved, matched):
+            if self._sender is None:
+                logger.info("отправитель уведомлений не настроен; лоты не отправляются")
+                break
             if self._storage.is_sent(
                 deal.subject.marketplace, deal.subject.external_id, deal.subject.price_nano
             ):
                 continue
+            if self._storage.count_sent_since(int(self._now().timestamp()) - 3600) >= self._settings.max_per_hour:
+                logger.info("лимит уведомлений в час достигнут; лишние GET-запросы не выполняются")
+                break
             try:
                 fresh = self._source.get_lot(deal.subject.marketplace, deal.subject.external_id)
             except SourceError as exc:
@@ -147,9 +161,6 @@ class NotificationService:
                     deal.subject.price_nano,
                     fresh.price_nano,
                 )
-                continue
-            if self._storage.count_sent_since(int(self._now().timestamp()) - 3600) >= self._settings.max_per_hour:
-                logger.info("лимит уведомлений в час достигнут; лот не отмечен отправленным")
                 continue
             reply = self._format(deal, self._now())
             if not self._sender.send(reply.text, reply.buttons):
@@ -210,9 +221,25 @@ class NotificationService:
             if top is None:
                 bid_text = "нет"
             else:
-                scope = "на всю коллекцию" if not any((top.model, top.backdrop, top.symbol)) else (
-                    "модель=" + (top.model or "—") + ", фон=" + (top.backdrop or "—")
-                )
+                if not any((top.model, top.backdrop, top.symbol)):
+                    scope = "на всю коллекцию"
+                else:
+                    lot_attrs = {
+                        "модель": lot.model.name if lot.model else None,
+                        "фон": lot.backdrop.name if lot.backdrop else None,
+                        "символ": lot.symbol.name if lot.symbol else None,
+                    }
+                    top_attrs = {"модель": top.model, "фон": top.backdrop, "символ": top.symbol}
+                    parts = [f"{name}={value or '—'}" for name, value in top_attrs.items()]
+                    mismatches = [
+                        name
+                        for name, value in top_attrs.items()
+                        if value is not None
+                        and (lot_attrs[name] or "").casefold() != value.casefold()
+                    ]
+                    scope = ", ".join(parts)
+                    if mismatches:
+                        scope += " — НЕ совпадает с лотом: " + ", ".join(mismatches)
                 bid_text = f"{format_ton(top.price_nano)} TON ({scope})"
         except SourceError as exc:
             logger.warning("заявка недоступна: %s", exc)
@@ -236,6 +263,8 @@ class NotificationService:
         return Reply(text=text, buttons=(button,) if button else ())
 
     def _warn_on_long_failure(self) -> None:
+        if self._sender is None:
+            return
         if self._consecutive_failures >= SOURCE_FAILURE_THRESHOLD and not self._failure_warning_sent:
             if self._sender.send(
                 f"⚠️ Thermos не отвечает {SOURCE_FAILURE_THRESHOLD} цикла подряд. "

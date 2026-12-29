@@ -43,5 +43,6 @@ class TelegramNotificationSender:
                     logger.error("TelegramRetryAfter: повторы исчерпаны")
                     return False
                 retries += 1
-                await asyncio.sleep(exc.retry_after)
+                wait_seconds = min(max(0.0, float(exc.retry_after)), 300.0)
+                await asyncio.sleep(wait_seconds)
 

@@ -9,6 +9,7 @@ Telegram. Без BOT_TOKEN в .env бот НЕ падает с traceback: печ
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import sys
@@ -109,18 +110,23 @@ def main() -> int:
             "в режиме настройки (на /start покажет ваш ID)."
         )
     filter_service = FilterService(source, storage)
-    interval = float(os.getenv("CHECK_INTERVAL_SECONDS") or "60")
-    max_hour = int(os.getenv("MAX_NOTIFICATIONS_PER_HOUR") or "10")
-    if interval <= 0 or max_hour <= 0:
-        print("ВНИМАНИЕ: интервал и лимит уведомлений должны быть больше 0; фоновый цикл не запущен.")
-        notifications = None
-    elif access.owner_id is None:
-        notifications = None
-    else:
-        notifications = NotificationService(
-            source, storage, None, settings=NotificationSettings(interval, max_hour),
-            owner_id=access.owner_id,
+    notifications = None
+    try:
+        interval = float(os.getenv("CHECK_INTERVAL_SECONDS") or "60")
+        max_hour = int(os.getenv("MAX_NOTIFICATIONS_PER_HOUR") or "10")
+        if not math.isfinite(interval) or interval <= 0 or max_hour <= 0:
+            raise ValueError("значения должны быть конечными числами больше 0")
+    except ValueError as exc:
+        print(
+            f"ВНИМАНИЕ: не удалось прочитать CHECK_INTERVAL_SECONDS или "
+            f"MAX_NOTIFICATIONS_PER_HOUR: {exc}. Фоновый цикл не запущен."
         )
+    else:
+        if access.owner_id is not None:
+            notifications = NotificationService(
+                source, storage, None, settings=NotificationSettings(interval, max_hour),
+                owner_id=access.owner_id,
+            )
     router_service = MessageRouter(
         access=access,
         gift_service=GiftService(source),
