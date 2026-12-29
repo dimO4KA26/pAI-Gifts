@@ -1,0 +1,17 @@
+{
+  "gift": {
+    "external_id": "81b51619-2f4a-4cde-9f10-4b0b6a9f5c02",
+    "marketplace": "MRKT",
+    "collection": "Lol Pop",
+    "model": {"name": "Lol Pop", "rarity_per_mille": 30},
+    "backdrop": {"name": "Pure Gold", "rarity_per_mille": 10},
+    "symbol": {"name": "Star", "rarity_per_mille": 8},
+    "number": 412007,
+    "price": "8139600000",
+    "image_url": "https://cdn.example/gift/lol-pop-412007.png",
+    "lottie_url": "https://cdn.example/gift/lol-pop-412007.json",
+    "rarity_score": 9.1,
+    "address": null
+  },
+  "metadata": {}
+}

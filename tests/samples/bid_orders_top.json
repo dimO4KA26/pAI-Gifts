@@ -1,0 +1,18 @@
+{
+  "top": {
+    "external_id": "9a48b2e5-461a-497d-a10d-242c0cb8b432",
+    "marketplace": "MRKT",
+    "collection": "Tama Gadget",
+    "price": "7850100000",
+    "price_min": "500000000",
+    "available": 9,
+    "is_transferable": true,
+    "created_at": "2026-12-29T10:36:21.626454Z",
+    "expires_at": "2027-01-05T10:36:21.626454Z"
+  },
+  "levels": [
+    {"price": "7850100000", "orders": 1, "available": 9, "marketplaces": ["MRKT"]},
+    {"price": "7826600000", "orders": 1, "available": 63, "marketplaces": ["MRKT"]},
+    {"price": "7810000000", "orders": 1, "available": 3, "marketplaces": ["MRKT"]}
+  ]
+}

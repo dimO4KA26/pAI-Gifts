@@ -1,0 +1,20 @@
+[
+  {
+    "name": "Evil Eye",
+    "image_url": "https://cdn.example/collections/evil-eye.png",
+    "stats": {"count": 1758, "floor": "15000000000"},
+    "id": "5825480571261813595"
+  },
+  {
+    "name": "Tama Gadget",
+    "image_url": "https://cdn.example/collections/tama-gadget.png",
+    "stats": {"count": 4186, "floor": "7650000000"},
+    "id": "5825480571261813596"
+  },
+  {
+    "name": "Lol Pop",
+    "image_url": "https://cdn.example/collections/lol-pop.png",
+    "stats": {"count": 500000, "floor": "8139600000"},
+    "id": "5825480571261813597"
+  }
+]
