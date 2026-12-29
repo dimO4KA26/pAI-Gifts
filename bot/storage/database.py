@@ -64,6 +64,7 @@ class SavedFilter:
     max_price_nano: Optional[int] = None
     min_diff_percent: Decimal = DEFAULT_MIN_DIFF_PERCENT
     created_at: str = ""
+    initialized: bool = False
 
     @property
     def min_diff_percent_text(self) -> str:
@@ -144,6 +145,17 @@ CREATE TABLE IF NOT EXISTS seen_lots (
 )
 """
 
+_CREATE_SENT_SQL = """
+CREATE TABLE IF NOT EXISTS sent_notifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    marketplace TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    price_nano INTEGER NOT NULL,
+    sent_at INTEGER NOT NULL,
+    UNIQUE (marketplace, external_id, price_nano)
+)
+"""
+
 
 class FilterStorage:
     """SQLite-хранилище: фильтры и замеченные лоты.
@@ -169,6 +181,10 @@ class FilterStorage:
             self._connection.execute("PRAGMA journal_mode=WAL")
             self._connection.execute(_CREATE_FILTERS_SQL)
             self._connection.execute(_CREATE_SEEN_SQL)
+            self._connection.execute(_CREATE_SENT_SQL)
+            columns = {row["name"] for row in self._connection.execute("PRAGMA table_info(filters)")}
+            if "initialized" not in columns:
+                self._connection.execute("ALTER TABLE filters ADD COLUMN initialized INTEGER NOT NULL DEFAULT 0")
             self._connection.commit()
 
     # -- жизненный цикл -----------------------------------------------------------
@@ -252,6 +268,7 @@ class FilterStorage:
             max_price_nano=clean_price,
             min_diff_percent=percent,
             created_at=created_at,
+            initialized=False,
         )
 
     def list_filters(self) -> list[SavedFilter]:
@@ -260,7 +277,7 @@ class FilterStorage:
             connection = self._ensure_open()
             rows = connection.execute(
                 "SELECT id, collection, model, backdrop, max_price_nano,"
-                " min_diff_percent, created_at FROM filters ORDER BY id ASC"
+                " min_diff_percent, created_at, initialized FROM filters ORDER BY id ASC"
             ).fetchall()
         return [self._row_to_filter(row) for row in rows]
 
@@ -270,7 +287,7 @@ class FilterStorage:
             connection = self._ensure_open()
             row = connection.execute(
                 "SELECT id, collection, model, backdrop, max_price_nano,"
-                " min_diff_percent, created_at FROM filters WHERE id = ?",
+                " min_diff_percent, created_at, initialized FROM filters WHERE id = ?",
                 (filter_id,),
             ).fetchone()
         return self._row_to_filter(row) if row is not None else None
@@ -375,6 +392,65 @@ class FilterStorage:
             ).fetchone()
         return int(row["n"])
 
+    def is_filter_initialized(self, filter_id: int) -> bool:
+        with self._lock:
+            connection = self._ensure_open()
+            row = connection.execute(
+                "SELECT initialized FROM filters WHERE id = ?", (filter_id,)
+            ).fetchone()
+        return bool(row["initialized"]) if row is not None else False
+
+    def initialize_filter(self, filter_id: int, lots: list[tuple[str, str, int]]) -> None:
+        """Запомнить все лоты первичной индексации и пометить фильтр в одной транзакции."""
+        with self._lock:
+            connection = self._ensure_open()
+            with connection:
+                for marketplace, external_id, price_nano in lots:
+                    connection.execute(
+                        "INSERT OR IGNORE INTO seen_lots"
+                        " (marketplace, external_id, price_nano, filter_id, seen_at)"
+                        " VALUES (?, ?, ?, ?, ?)",
+                        (marketplace, external_id, price_nano, filter_id, _now_text()),
+                    )
+                connection.execute(
+                    "UPDATE filters SET initialized = 1 WHERE id = ?", (filter_id,)
+                )
+
+    def mark_sent(
+        self,
+        *,
+        marketplace: str,
+        external_id: str,
+        price_nano: int,
+        sent_at_epoch: int,
+    ) -> None:
+        """Сохранить историю только после успешной отправки."""
+        with self._lock:
+            connection = self._ensure_open()
+            with connection:
+                connection.execute(
+                    "INSERT OR REPLACE INTO sent_notifications"
+                    " (marketplace, external_id, price_nano, sent_at) VALUES (?, ?, ?, ?)",
+                    (marketplace, external_id, price_nano, sent_at_epoch),
+                )
+
+    def is_sent(self, marketplace: str, external_id: str, price_nano: int) -> bool:
+        with self._lock:
+            connection = self._ensure_open()
+            row = connection.execute(
+                "SELECT 1 FROM sent_notifications WHERE marketplace = ? AND external_id = ?"
+                " AND price_nano = ?", (marketplace, external_id, price_nano)
+            ).fetchone()
+        return row is not None
+
+    def count_sent_since(self, since_epoch: int) -> int:
+        with self._lock:
+            connection = self._ensure_open()
+            row = connection.execute(
+                "SELECT COUNT(*) AS n FROM sent_notifications WHERE sent_at >= ?", (since_epoch,)
+            ).fetchone()
+        return int(row["n"])
+
     # -- helpers -------------------------------------------------------------------
 
     @staticmethod
@@ -392,4 +468,5 @@ class FilterStorage:
             # Строка из базы -> Decimal напрямую: точно, без float.
             min_diff_percent=Decimal(str(row["min_diff_percent"])),
             created_at=row["created_at"],
+            initialized=bool(row["initialized"]),
         )

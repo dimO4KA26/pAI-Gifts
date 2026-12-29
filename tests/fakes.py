@@ -77,7 +77,12 @@ class FakeGiftSource(GiftSource):
         attributes_error: Optional[Exception] = None,
         buy_order_result: Optional[BuyOrderResult] = None,
         buy_order_error: Optional[Exception] = None,
+        lots: Optional[dict[tuple[str, str], Lot]] = None,
+        get_lot_error: Optional[Exception] = None,
     ) -> None:
+        self.lots = lots or {}
+        self.get_lot_error = get_lot_error
+        self.get_lot_calls: list[tuple[str, str]] = []
         self.collections = collections if collections is not None else []
         self.attributes = attributes if attributes is not None else {}
         self.search_result = search_result
@@ -110,7 +115,10 @@ class FakeGiftSource(GiftSource):
         return SearchResult(items=[], count=0, page=filters.page, pages=1)
 
     def get_lot(self, marketplace: str, external_id: str) -> Lot:
-        raise NotImplementedError("в тестах задачи 4 не используется")
+        self.get_lot_calls.append((marketplace, external_id))
+        if self.get_lot_error is not None:
+            raise self.get_lot_error
+        return self.lots[(marketplace, external_id)]
 
     def list_collections(self) -> list[Collection]:
         self.collections_calls += 1

@@ -9,6 +9,7 @@ Telegram. Без BOT_TOKEN в .env бот НЕ падает с traceback: печ
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import sys
@@ -91,6 +92,7 @@ def main() -> int:
 
     from bot.services.access import AccessPolicy
     from bot.services.filter_service import FilterService
+    from bot.services.notification_service import NotificationService, NotificationSettings
     from bot.services.gift_service import GiftService
     from bot.services.message_router import MessageRouter
     from bot.sources.thermos import ThermosSource
@@ -107,10 +109,29 @@ def main() -> int:
             "ВНИМАНИЕ: OWNER_ID в .env задан, но это не число — бот работает "
             "в режиме настройки (на /start покажет ваш ID)."
         )
+    filter_service = FilterService(source, storage)
+    notifications = None
+    try:
+        interval = float(os.getenv("CHECK_INTERVAL_SECONDS") or "60")
+        max_hour = int(os.getenv("MAX_NOTIFICATIONS_PER_HOUR") or "10")
+        if not math.isfinite(interval) or interval <= 0 or max_hour <= 0:
+            raise ValueError("значения должны быть конечными числами больше 0")
+    except ValueError as exc:
+        print(
+            f"ВНИМАНИЕ: не удалось прочитать CHECK_INTERVAL_SECONDS или "
+            f"MAX_NOTIFICATIONS_PER_HOUR: {exc}. Фоновый цикл не запущен."
+        )
+    else:
+        if access.owner_id is not None:
+            notifications = NotificationService(
+                source, storage, None, settings=NotificationSettings(interval, max_hour),
+                owner_id=access.owner_id,
+            )
     router_service = MessageRouter(
         access=access,
         gift_service=GiftService(source),
-        filter_service=FilterService(source, storage),
+        filter_service=filter_service,
+        notification_service=notifications,
     )
 
     try:

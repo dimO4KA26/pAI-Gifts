@@ -78,3 +78,19 @@ class TestMainStartup:
         # finally сработал и при исключении из run_bot.
         assert startup_env["close"] == 1
         assert (tmp_path / "data" / "bot.db").is_file()
+
+
+def test_invalid_notification_settings_do_not_crash(startup_env, monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("CHECK_INTERVAL_SECONDS", "не число")
+    seen = {}
+
+    def fake_run_bot(*, token, service, close_service=None):
+        seen["service"] = service
+        return 0
+
+    monkeypatch.setattr("bot.telegram.app.run_bot", fake_run_bot)
+    assert bot_main.main() == 0
+    captured = capsys.readouterr()
+    assert "не удалось прочитать" in captured.out
+    assert "Traceback" not in captured.err
+    assert seen["service"]._notifications is None
