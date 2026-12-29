@@ -9,4 +9,4 @@ from __future__ import annotations
 
 
 class SearchCommandError(ValueError):
-    """Команда (/search, /models) написана в неверном формате или в ней ошибка."""
+    """Команда (/search, /models, /add, /delete) написана в неверном формате или в ней ошибка."""
