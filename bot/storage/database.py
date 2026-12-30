@@ -44,9 +44,18 @@ DEFAULT_MIN_DIFF_PERCENT = Decimal("10")
 _MIN_DIFF_EXCLUSIVE = Decimal("0")
 _MAX_DIFF_PERCENT = Decimal("99")
 
+# Верхняя граница signed 64-bit INTEGER в SQLite. Значение больше неё
+# нельзя записать в базу: sqlite3 падает с OverflowError. Поэтому цену
+# проверяем заранее и возвращаем понятную ошибку.
+SQLITE_MAX_INT = 9_223_372_036_854_775_807
+
 
 class TooManyFiltersError(ValueError):
     """Попытка сохранить фильтр сверх лимита MAX_FILTERS."""
+
+
+class PriceTooLargeError(ValueError):
+    """Цена в нанотонах не помещается в SQLite INTEGER (signed 64 bit)."""
 
 
 @dataclass(frozen=True)
@@ -116,7 +125,30 @@ def _validate_price_nano(value: Optional[int]) -> Optional[int]:
         raise ValueError("цена должна быть целым числом нанотонов или отсутствовать")
     if value < 0:
         raise ValueError("цена в нанотонах не может быть отрицательной")
+    if value > SQLITE_MAX_INT:
+        raise PriceTooLargeError(
+            f"цена в нанотонах слишком большая для SQLite INTEGER "
+            f"(signed 64-bit): {value}. Максимум, который можно сохранить "
+            f"в базе, — {SQLITE_MAX_INT} нанотонов."
+        )
     return value
+
+
+def _validate_sqlite_integer(value: int, field_name: str) -> int:
+    """Проверить целое поле перед связыванием с signed 64-bit SQLite INTEGER."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field_name} должно быть целым числом")
+    if value < -SQLITE_MAX_INT - 1 or value > SQLITE_MAX_INT:
+        raise ValueError(
+            f"{field_name} вне диапазона signed 64-bit SQLite INTEGER: {value}"
+        )
+    return value
+
+
+def _validate_optional_filter_id(value: Optional[int]) -> Optional[int]:
+    if value is None:
+        return None
+    return _validate_sqlite_integer(value, "filter_id")
 
 
 _CREATE_FILTERS_SQL = """
@@ -174,18 +206,29 @@ class FilterStorage:
         self._connection = sqlite3.connect(
             str(self._path), check_same_thread=False
         )
-        self._connection.row_factory = sqlite3.Row
-        with self._lock:
-            # WAL: журнал рядом с базой, читатели не блокируют писателя.
-            # Для :memory: SQLite сам вернёт обычный журнал — это нормально.
-            self._connection.execute("PRAGMA journal_mode=WAL")
-            self._connection.execute(_CREATE_FILTERS_SQL)
-            self._connection.execute(_CREATE_SEEN_SQL)
-            self._connection.execute(_CREATE_SENT_SQL)
-            columns = {row["name"] for row in self._connection.execute("PRAGMA table_info(filters)")}
-            if "initialized" not in columns:
-                self._connection.execute("ALTER TABLE filters ADD COLUMN initialized INTEGER NOT NULL DEFAULT 0")
-            self._connection.commit()
+        try:
+            self._connection.row_factory = sqlite3.Row
+            with self._lock:
+                # WAL: журнал рядом с базой, читатели не блокируют писателя.
+                # Для :memory: SQLite сам вернёт обычный журнал — это нормально.
+                self._connection.execute("PRAGMA journal_mode=WAL")
+                self._connection.execute(_CREATE_FILTERS_SQL)
+                self._connection.execute(_CREATE_SEEN_SQL)
+                self._connection.execute(_CREATE_SENT_SQL)
+                columns = {
+                    row["name"]
+                    for row in self._connection.execute("PRAGMA table_info(filters)")
+                }
+                if "initialized" not in columns:
+                    self._connection.execute(
+                        "ALTER TABLE filters ADD COLUMN initialized INTEGER NOT NULL DEFAULT 0"
+                    )
+                self._connection.commit()
+        except Exception:
+            # Если база открылась, но структуру создать не удалось (битый файл,
+            # нет прав), соединение не оставляем висеть открытым.
+            self._connection.close()
+            raise
 
     # -- жизненный цикл -----------------------------------------------------------
 
@@ -335,6 +378,7 @@ class FilterStorage:
             raise ValueError("у лота должны быть marketplace и external_id")
         clean_price = _validate_price_nano(price_nano)
         assert clean_price is not None  # цена лота обязательна; проверка выше
+        clean_filter_id = _validate_optional_filter_id(filter_id)
 
         with self._lock:
             connection = self._ensure_open()
@@ -355,7 +399,7 @@ class FilterStorage:
                         clean_market,
                         clean_external,
                         clean_price,
-                        filter_id,
+                        clean_filter_id,
                         _now_text(),
                     ),
                 )
@@ -402,18 +446,24 @@ class FilterStorage:
 
     def initialize_filter(self, filter_id: int, lots: list[tuple[str, str, int]]) -> None:
         """Запомнить все лоты первичной индексации и пометить фильтр в одной транзакции."""
+        clean_filter_id = _validate_optional_filter_id(filter_id)
+        validated_lots: list[tuple[str, str, int]] = []
+        for marketplace, external_id, price_nano in lots:
+            clean_price = _validate_price_nano(price_nano)
+            assert clean_price is not None
+            validated_lots.append((marketplace, external_id, clean_price))
         with self._lock:
             connection = self._ensure_open()
             with connection:
-                for marketplace, external_id, price_nano in lots:
+                for marketplace, external_id, clean_price in validated_lots:
                     connection.execute(
                         "INSERT OR IGNORE INTO seen_lots"
                         " (marketplace, external_id, price_nano, filter_id, seen_at)"
                         " VALUES (?, ?, ?, ?, ?)",
-                        (marketplace, external_id, price_nano, filter_id, _now_text()),
+                        (marketplace, external_id, clean_price, clean_filter_id, _now_text()),
                     )
                 connection.execute(
-                    "UPDATE filters SET initialized = 1 WHERE id = ?", (filter_id,)
+                    "UPDATE filters SET initialized = 1 WHERE id = ?", (clean_filter_id,)
                 )
 
     def mark_sent(
@@ -423,15 +473,37 @@ class FilterStorage:
         external_id: str,
         price_nano: int,
         sent_at_epoch: int,
+        filter_id: Optional[int] = None,
     ) -> None:
-        """Сохранить историю только после успешной отправки."""
+        """Сохранить факт успешной отправки и обновить минимум замеченной цены.
+
+        Обе записи делаются в ОДНОЙ транзакции SQLite: либо отправка и новизна
+        зафиксировались вместе, либо (при сбое) не зафиксировались вовсе.
+        Вызывать только после того, как Telegram принял уведомление.
+        """
+        clean_market = (marketplace or "").strip()
+        clean_external = (external_id or "").strip()
+        if not clean_market or not clean_external:
+            raise ValueError("у лота должны быть marketplace и external_id")
+        clean_price = _validate_price_nano(price_nano)
+        assert clean_price is not None
+        clean_filter_id = _validate_optional_filter_id(filter_id)
+        clean_sent_at = _validate_sqlite_integer(sent_at_epoch, "sent_at_epoch")
         with self._lock:
             connection = self._ensure_open()
             with connection:
                 connection.execute(
                     "INSERT OR REPLACE INTO sent_notifications"
                     " (marketplace, external_id, price_nano, sent_at) VALUES (?, ?, ?, ?)",
-                    (marketplace, external_id, price_nano, sent_at_epoch),
+                    (clean_market, clean_external, clean_price, clean_sent_at),
+                )
+                # Та же цена в seen_lots -> MIN(price_nano) по лоту понижается:
+                # повторная цена или более высокая снова не станут «новыми».
+                connection.execute(
+                    "INSERT OR IGNORE INTO seen_lots"
+                    " (marketplace, external_id, price_nano, filter_id, seen_at)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (clean_market, clean_external, clean_price, clean_filter_id, _now_text()),
                 )
 
     def is_sent(self, marketplace: str, external_id: str, price_nano: int) -> bool:

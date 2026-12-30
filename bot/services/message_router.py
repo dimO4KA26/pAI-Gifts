@@ -121,7 +121,21 @@ class MessageRouter:
             elif command == "delete":
                 text = self._filters.delete_filter(args)
             else:  # check
-                text = self._filters.check_filters(args)
+                result = self._filters.check_filters(args)
+                raw_text = result.text if hasattr(result, "text") else str(result)
+                text = truncate_for_telegram(raw_text)
+                # Фиксируем только полные строки, которые действительно
+                # остались после обрезки. Callback выполнится в handlers.py
+                # только после успешной отправки сообщения.
+                included = (
+                    result.included_deals(text)
+                    if hasattr(result, "included_deals")
+                    else ()
+                )
+                on_delivered = None
+                if getattr(result, "deals", ()):
+                    on_delivered = lambda: self._filters.commit_deals(included)
+                return Reply(text=text, on_delivered=on_delivered)
             return Reply(text=truncate_for_telegram(text))
         return Reply(text=UNKNOWN_COMMAND_TEXT)
 
@@ -143,5 +157,9 @@ class MessageRouter:
             "… (ответ обрезан под лимит Telegram)" in original_text
         )
         if was_truncated:
-            return Reply(text=text)
-        return Reply(text=text, buttons=service_reply.buttons)
+            return Reply(text=text, on_delivered=service_reply.on_delivered)
+        return Reply(
+            text=text,
+            buttons=service_reply.buttons,
+            on_delivered=service_reply.on_delivered,
+        )

@@ -37,9 +37,16 @@ def parse_owner_id(text: Optional[str]) -> Optional[int]:
     if text is None:
         return None
     cleaned = text.strip()
-    if not cleaned.isdigit():
+    # Разрешаем только обычные ASCII-цифры. Юникодный isdigit() принимает
+    # «²» и другие знаки, для которых int() может бросить ValueError;
+    # не-ASCII цифры по правилам настройки также не считаем OWNER_ID.
+    if not cleaned.isascii() or not cleaned.isdigit():
         return None
-    value = int(cleaned)
+    try:
+        value = int(cleaned)
+    except ValueError:
+        # Слишком длинная строка также может не пройти ограничение int().
+        return None
     if value <= 0:
         return None
     return value

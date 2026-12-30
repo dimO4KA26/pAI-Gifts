@@ -14,7 +14,9 @@ import pytest
 
 from bot.storage.database import (
     MAX_FILTERS,
+    SQLITE_MAX_INT,
     FilterStorage,
+    PriceTooLargeError,
     TooManyFiltersError,
 )
 
@@ -248,3 +250,45 @@ class TestSeenLots:
         assert storage.is_new_lot("MRKT", "lot-1", 8 * ton) is False
         assert storage.is_new_lot("MRKT", "lot-1", 7 * ton) is True
         assert storage.is_new_lot("MRKT", "lot-1", 9 * ton) is False
+
+
+class TestSQLiteIntegerBoundAndTransactions:
+    def test_price_above_signed_64_bit_is_clear_error(self, storage: FilterStorage) -> None:
+        with pytest.raises(PriceTooLargeError, match="слишком большая"):
+            storage.add_filter("Xmas Stocking", max_price_nano=SQLITE_MAX_INT + 1)
+        assert storage.count_filters() == 0
+
+        # Граница включительно записывается без OverflowError.
+        saved = storage.add_filter("Xmas Stocking", max_price_nano=SQLITE_MAX_INT)
+        assert saved.max_price_nano == SQLITE_MAX_INT
+
+    def test_mark_sent_rejects_huge_price_before_writing(self, storage: FilterStorage) -> None:
+        with pytest.raises(PriceTooLargeError):
+            storage.mark_sent(
+                marketplace="MRKT",
+                external_id="too-expensive",
+                price_nano=SQLITE_MAX_INT + 1,
+                sent_at_epoch=1,
+            )
+        assert storage.count_sent_since(0) == 0
+        assert storage.count_seen_lots() == 0
+
+    def test_sent_and_seen_are_written_in_one_transaction(
+        self, storage: FilterStorage
+    ) -> None:
+        # Принудительно роняем вторую запись: первая должна откатиться.
+        storage._connection.execute(  # noqa: SLF001 — тест транзакции
+            "CREATE TRIGGER fail_seen_insert BEFORE INSERT ON seen_lots "
+            "BEGIN SELECT RAISE(ABORT, 'forced seen failure'); END"
+        )
+        storage._connection.commit()  # noqa: SLF001
+        with pytest.raises(sqlite3.IntegrityError):
+            storage.mark_sent(
+                marketplace="MRKT",
+                external_id="atomic-lot",
+                price_nano=6_000_000_000,
+                sent_at_epoch=1,
+                filter_id=1,
+            )
+        assert storage.is_sent("MRKT", "atomic-lot", 6_000_000_000) is False
+        assert storage.is_new_lot("MRKT", "atomic-lot", 6_000_000_000) is True

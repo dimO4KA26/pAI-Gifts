@@ -56,9 +56,17 @@ async def handle_message(message: Message, service: MessageService) -> None:
     )
     markup = _build_reply_markup(reply)
     if markup is None:
-        await message.answer(reply.text)
+        sent = await message.answer(reply.text)
     else:
-        await message.answer(reply.text, reply_markup=markup)
+        sent = await message.answer(reply.text, reply_markup=markup)
+    # Некоторые двойники и обёртки могут сигнализировать об ошибке False.
+    # При исключении answer() следующая строка не выполнится вообще.
+    if sent is False:
+        return
+    # Доставка подтверждена: теперь можно зафиксировать показанные лоты.
+    deliver = getattr(reply, "deliver", None)
+    if deliver is not None:
+        deliver()
 
 
 def build_router(service: MessageService) -> Router:

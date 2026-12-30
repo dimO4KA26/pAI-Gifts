@@ -150,9 +150,43 @@ def test_failed_send_does_not_mark_sent(tmp_path):
     replace_source(svc, source_for([newer, cheap, expensive, next_new]))
     assert svc.run_cycle() == 0
     assert not db.is_sent("MRKT", "newer", 6_000_000_000)
+    # Ошибка Telegram не фиксирует и seen_lots: лот останется новым.
+    assert db.is_new_lot("MRKT", "newer", 6_000_000_000) is True
     sender.result = True
     assert svc.run_cycle() == 1
     assert db.is_sent("MRKT", "newer", 6_000_000_000)
+    assert db.is_new_lot("MRKT", "newer", 6_000_000_000) is False
+
+
+def test_price_sequence_and_manual_check_after_auto_notification(tmp_path):
+    """К-02: 6→6→7→5→6 TON; следующий похожий лот — 10 TON."""
+    ton = 1_000_000_000
+
+    def source_at(price_ton: int):
+        cheap, expensive = pair(cheap_price=price_ton * ton)
+        return source_for([cheap, expensive])
+
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking", model="Snow")
+    sender = FakeSender()
+    svc = service(source_at(10), db, sender)
+    # Первичная индексация при одинаковых ценах 10/10 не отправляет уведомление.
+    assert svc.run_cycle() == 0
+
+    results = []
+    for index, price_ton in enumerate((6, 6, 7, 5, 6)):
+        replace_source(svc, source_at(price_ton))
+        results.append(svc.run_cycle())
+        if index == 0:
+            # После успешного автоуведомления ручной /check тот же лот не показывает.
+            manual = svc._filters.check_filters("")  # noqa: SLF001 — общий сервис
+            assert manual.deals == ()
+            assert "новых выгодных лотов не найдено" in manual
+
+    assert results == [1, 0, 0, 1, 0]
+    assert len(sender.messages) == 2
+    assert db.is_sent("MRKT", "cheap", 6 * ton)
+    assert db.is_sent("MRKT", "cheap", 5 * ton)
 
 
 def test_hour_limit_survives_reopen(tmp_path):
