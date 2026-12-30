@@ -9,6 +9,7 @@
 хранилищем, снижение цены проходит как новое событие.
 """
 
+import asyncio
 from decimal import Decimal
 from pathlib import Path
 from typing import Optional
@@ -27,6 +28,7 @@ from bot.services.texts import (
     FILTERS_UNAVAILABLE_TEXT,
     SETUP_HINT_TEXT,
 )
+from bot.telegram.handlers import handle_message
 from bot.sources.base import SearchFilters
 from bot.sources.exceptions import SourceNetworkError
 from bot.sources.models import (
@@ -37,7 +39,7 @@ from bot.sources.models import (
     SearchResult,
 )
 from bot.storage.database import MAX_FILTERS, FilterStorage, SavedFilter
-from fakes import NOW, FakeGiftSource, make_lot
+from fakes import NOW, FakeGiftSource, StubMessage, make_lot
 
 TON = 1_000_000_000
 
@@ -194,6 +196,13 @@ class TestAddFilter:
         service = make_service(plain_source(), storage)
         text = service.add_filter("Xmas Stocking; до=abc")
         assert "не похожа на число" in text
+        assert storage.count_filters() == 0
+
+    def test_price_above_sqlite_limit_is_user_error(self, storage: FilterStorage) -> None:
+        service = make_service(plain_source(), storage)
+        text = service.add_filter("Xmas Stocking; до=9999999999")
+        assert "слишком большая" in text
+        assert "внутренняя ошибка" not in text.lower()
         assert storage.count_filters() == 0
 
     def test_unknown_key_and_bare_part(self, storage: FilterStorage) -> None:
@@ -514,7 +523,10 @@ class TestSelectionSeen:
         source = self.mutable_source(10 * TON)
         service = make_service(source, storage)
         saved = saved_filter(storage)
-        assert len(service.find_new_deals(saved)) == 1
+        deals = service.find_new_deals(saved)
+        assert len(deals) == 1
+        # Фиксация происходит явно после доставки, а не при поиске кандидатов.
+        service.commit_deals(deals)
         assert service.find_new_deals(saved) == []
         assert storage.is_new_lot("MRKT", "x", 10 * TON) is False
 
@@ -522,12 +534,15 @@ class TestSelectionSeen:
         source = self.mutable_source(10 * TON)
         service = make_service(source, storage)
         saved = saved_filter(storage)
-        assert len(service.find_new_deals(saved)) == 1
+        first = service.find_new_deals(saved)
+        assert len(first) == 1
+        service.commit_deals(first)
 
         self.set_subject_price(source, 8 * TON)  # снижение — новое событие
         deals = service.find_new_deals(saved)
         assert len(deals) == 1
         assert deals[0].subject.price_nano == 8 * TON
+        service.commit_deals(deals)
 
         self.set_subject_price(source, 9 * TON)  # выше уже замеченной низкой — повтор
         assert service.find_new_deals(saved) == []
@@ -552,6 +567,8 @@ class TestCheckCommand:
         assert "8 TON" in first
         assert "разница 20%" in first
         assert DEAL_DISCLAIMER in first
+        # Имитируем успешную доставку первого ответа.
+        service.commit_deals(first.included_deals(first.text))
 
         second = service.check_filters("")
         assert "новых выгодных лотов не найдено" in second
@@ -664,6 +681,8 @@ class TestCheckSourceErrorIsolation:
         assert "не удалось проверить" in text
         assert "Не удалось связаться с Thermos" in text
         assert DEAL_DISCLAIMER in text
+        # Имитируем доставку ответа: только показанные лоты фиксируются.
+        service.commit_deals(text.included_deals(text.text))
         # Лот первого фильтра отмечен в базе: повторно он не покажется.
         assert storage.is_new_lot("MRKT", "a", 8 * TON) is False
         again = service.check_filters("")
@@ -680,3 +699,100 @@ class TestCheckSourceErrorIsolation:
         assert "не удалось проверить" in text
         assert "Не удалось связаться с Thermos" in text
         assert DEAL_DISCLAIMER in text
+
+
+class TestCheckDelivery:
+    """К-03: обрезка и ошибка Telegram не теряют непоказанные лоты."""
+
+    @staticmethod
+    def make_router(source: PagedSource, service: FilterService) -> MessageRouter:
+        return MessageRouter(
+            access=AccessPolicy("424242"),
+            gift_service=GiftService(source, now_provider=lambda: NOW),  # type: ignore[arg-type]
+            filter_service=service,
+        )
+
+    def test_long_output_marks_only_complete_lines_after_delivery(
+        self, storage: FilterStorage
+    ) -> None:
+        collection = "Очень длинное название коллекции подарков " * 12
+        lots: list[Lot] = []
+        for index in range(35):
+            model = f"Model {index:02d}"
+            lots.extend(
+                [
+                    make_lot(
+                        external_id=f"subject-{index}",
+                        number=index * 2 + 1,
+                        collection=collection,
+                        model=model,
+                        price_nano=5 * TON,
+                    ),
+                    make_lot(
+                        external_id=f"next-{index}",
+                        number=index * 2 + 2,
+                        collection=collection,
+                        model=model,
+                        price_nano=10 * TON,
+                    ),
+                ]
+            )
+        source = PagedSource(pages=[lots], pages_total=1)
+        service = make_service(source, storage)
+        saved_filter(storage, collection=collection)
+        router = self.make_router(source, service)
+
+        # Поиск сам по себе ничего не записывает, даже если текст обрезан.
+        pending = service.check_filters("")
+        assert len(pending.deals) == 35
+        reply = router.handle_message_reply("/check", 424242)
+        assert len(reply.text) <= 4096
+        assert reply.on_delivered is not None
+        assert storage.count_seen_lots() == 0
+
+        # Настоящий handlers.py вызывает delivery callback после answer().
+        message = StubMessage("/check", user_id=424242)
+        asyncio.run(handle_message(message, router))
+        text = message.replies[0]
+        included = pending.included_deals(text)
+        assert 0 < len(included) < len(pending.deals)
+        included_ids = {deal.subject.external_id for deal in included}
+        omitted_ids = {
+            deal.subject.external_id
+            for deal in pending.deals
+            if deal.subject.external_id not in included_ids
+        }
+        assert storage.count_seen_lots() == len(included)
+
+        # Непоказанные лоты остаются новыми и находятся при повторном /check.
+        second = service.check_filters("")
+        second_ids = {deal.subject.external_id for deal in second.deals}
+        assert omitted_ids <= second_ids
+
+    def test_send_error_does_not_mark_lots_and_next_check_finds_them(
+        self, storage: FilterStorage
+    ) -> None:
+        lots = [
+            make_lot(external_id="a", number=1, price_nano=8 * TON),
+            make_lot(external_id="b", number=2, price_nano=10 * TON),
+        ]
+        source = PagedSource(pages=[lots], pages_total=1)
+        service = make_service(source, storage)
+        saved_filter(storage)
+        router = self.make_router(source, service)
+
+        class FailingMessage(StubMessage):
+            async def answer(self, text: str, **kwargs) -> None:
+                raise RuntimeError("Telegram недоступен для теста")
+
+        with pytest.raises(RuntimeError, match="Telegram недоступен"):
+            asyncio.run(handle_message(FailingMessage("/check", 424242), router))
+        assert storage.count_seen_lots() == 0
+        # Недоставленный лот ещё кандидат, а не потерян.
+        assert len(service.check_filters("").deals) == 1
+
+        delivered = StubMessage("/check", user_id=424242)
+        asyncio.run(handle_message(delivered, router))
+        assert len(delivered.replies) == 1
+        assert storage.count_seen_lots() == 1
+        assert service.check_filters("").deals == ()

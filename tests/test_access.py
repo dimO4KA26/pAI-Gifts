@@ -39,6 +39,14 @@ class TestParseOwnerId:
         # Telegram ID — положительное целое; 0 считаем незаданным.
         assert parse_owner_id("0") is None
 
+    def test_non_ascii_digits_are_rejected_without_value_error(self):
+        for value in ("²", "١٢٣", "１２３"):
+            assert parse_owner_id(value) is None
+            assert AccessPolicy(value).configured is False
+
+    def test_too_long_ascii_number_is_rejected_without_value_error(self):
+        assert parse_owner_id("9" * 5000) is None
+
     def test_zero_owner_is_setup_mode(self):
         policy = AccessPolicy("0")
         assert policy.configured is False

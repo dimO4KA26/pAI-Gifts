@@ -1,27 +1,21 @@
-"""Запуск main() с правдоподобным токеном (задача 7, правка по проверке PR №8).
+"""Запуск бота: сборка main() и настоящий run_bot() с двойниками Telegram.
 
-Регрессия: в bot/main.py не хватало импорта ``Path`` — строка
-``FilterStorage(Path("data") / "bot.db")`` падала при реальном запуске
-с NameError, хотя все тесты без токена проходили (они завершаются раньше).
-
-Настоящий Telegram и сеть не используются: ``run_bot`` подменён фунцией-
-двойником, токен фиктивный (только формат), рабочий каталог — tmp_path.
-Проверяется, что main() доходит до run_bot, создаёт data/bot.db,
-подключает службу фильтров и закрывает хранилище в finally — в том числе
-когда run_bot бросает исключение.
+Сеть и настоящий Telegram не используются. В тестах main() подменяется только
+run_bot, а в тестах run_bot — только Bot и Dispatcher; сама функция запуска
+вызывается настоящая. Токен фиктивный и собран из частей.
 """
 
+import asyncio
+import threading
 from pathlib import Path
 
 import pytest
 
 from bot import main as bot_main
+from bot.services.links import Reply
 from bot.storage.database import FilterStorage
+from bot.telegram.app import run_bot
 
-# Фиктивный токен ТОЛЬКО под формат Telegram (цифры + ":" + длинный хвост).
-# Собран из частей нарочно: целый «пример из документации Telegram» в коде
-# не пишем, чтобы автоматические сканеры секретов не срабатывали ложно
-# (та же замена сделана в bot/main.py в задаче 9).
 FAKE_TOKEN = "123456:" + "A" * 24
 
 
@@ -31,7 +25,6 @@ def startup_env(monkeypatch, tmp_path: Path):
     monkeypatch.setenv("BOT_TOKEN", FAKE_TOKEN)
     monkeypatch.setenv("OWNER_ID", "424242")
     monkeypatch.setenv("X_AUTH_KEY", "")
-    # Шпион на close(): считаем вызовы, но зовём настоящий close.
     calls = {"close": 0}
     real_close = FilterStorage.close
 
@@ -49,46 +42,41 @@ class TestMainStartup:
     ) -> None:
         seen: dict[str, object] = {}
 
-        def fake_run_bot(*, token, service, close_service=None):
-            seen["token"] = token
-            seen["service"] = service
+        def fake_run_bot(*, token, service, close_service=None, notifications=None):
+            seen.update(token=token, service=service, notifications=notifications)
             return 0
 
         monkeypatch.setattr("bot.telegram.app.run_bot", fake_run_bot)
-
-        code = bot_main.main()
-
-        assert code == 0
+        assert bot_main.main() == 0
         assert seen["token"] == FAKE_TOKEN
-        # Служба фильтров подключена к маршрутизатору (иначе /add недоступны).
-        assert seen["service"]._filters is not None  # noqa: SLF001 — тест сборки
-        # База создана во временном каталоге, в data/bot.db.
+        assert seen["service"]._filters is not None  # noqa: SLF001
+        # notifications передаётся в run_bot явно, а не угадывается в _run().
+        assert seen["notifications"] is seen["service"]._notifications  # noqa: SLF001
+        assert seen["notifications"] is not None
         assert (tmp_path / "data" / "bot.db").is_file()
-        # Хранилище закрыто в finally ровно один раз.
         assert startup_env["close"] == 1
 
     def test_storage_closed_even_when_run_bot_raises(
         self, startup_env, monkeypatch, tmp_path: Path
     ) -> None:
-        def boom_run_bot(*, token, service, close_service=None):
+        def boom_run_bot(*, token, service, close_service=None, notifications=None):
             raise RuntimeError("поломка polling для теста")
 
         monkeypatch.setattr("bot.telegram.app.run_bot", boom_run_bot)
-
         with pytest.raises(RuntimeError):
             bot_main.main()
-
-        # finally сработал и при исключении из run_bot.
         assert startup_env["close"] == 1
         assert (tmp_path / "data" / "bot.db").is_file()
 
 
-def test_invalid_notification_settings_do_not_crash(startup_env, monkeypatch, tmp_path, capsys):
+def test_invalid_notification_settings_do_not_crash(
+    startup_env, monkeypatch, tmp_path, capsys
+):
     monkeypatch.setenv("CHECK_INTERVAL_SECONDS", "не число")
     seen = {}
 
-    def fake_run_bot(*, token, service, close_service=None):
-        seen["service"] = service
+    def fake_run_bot(*, token, service, close_service=None, notifications=None):
+        seen.update(service=service, notifications=notifications)
         return 0
 
     monkeypatch.setattr("bot.telegram.app.run_bot", fake_run_bot)
@@ -97,3 +85,200 @@ def test_invalid_notification_settings_do_not_crash(startup_env, monkeypatch, tm
     assert "не удалось прочитать" in captured.out
     assert "Traceback" not in captured.err
     assert seen["service"]._notifications is None
+    assert seen["notifications"] is None
+
+
+class TestMainStartupErrors:
+    """С-12/С-13: понятный код 1 без traceback при сбое .env и базы."""
+
+    def test_bad_env_encoding_is_reported(self, monkeypatch, capsys, tmp_path):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("BOT_TOKEN", FAKE_TOKEN)
+
+        def bad_load_dotenv():
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+        monkeypatch.setattr(bot_main, "load_dotenv", bad_load_dotenv)
+        assert bot_main.main() == 1
+        captured = capsys.readouterr()
+        assert ".env" in captured.out
+        assert "UTF-8" in captured.out
+        assert "Traceback" not in captured.out
+        assert "Traceback" not in captured.err
+
+    def test_unreadable_env_is_reported(self, monkeypatch, capsys, tmp_path):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("BOT_TOKEN", FAKE_TOKEN)
+
+        def raising_load_dotenv():
+            raise OSError("доступ запрещён")
+
+        monkeypatch.setattr(bot_main, "load_dotenv", raising_load_dotenv)
+        assert bot_main.main() == 1
+        captured = capsys.readouterr()
+        assert ".env" in captured.out
+        assert "Traceback" not in captured.err
+
+    def test_db_open_failure_is_reported(self, monkeypatch, capsys, tmp_path):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("BOT_TOKEN", FAKE_TOKEN)
+        monkeypatch.setenv("OWNER_ID", "424242")
+        monkeypatch.setenv("X_AUTH_KEY", "")
+        # Путь data/bot.db занят папкой: SQLite не может открыть файл.
+        (tmp_path / "data" / "bot.db").mkdir(parents=True)
+        assert bot_main.main() == 1
+        captured = capsys.readouterr()
+        assert "bot.db" in captured.out
+        assert "Traceback" not in captured.out
+        assert "Traceback" not in captured.err
+
+
+# -- настоящий run_bot с двойниками Bot и Dispatcher (К-01) --------------------
+
+
+class FakeSession:
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class FakeBot:
+    def __init__(self, token: str) -> None:
+        self.token = token
+        self.session = FakeSession()
+        self.webhook_dropped = False
+
+    async def delete_webhook(self, drop_pending_updates: bool = False) -> None:
+        self.webhook_dropped = drop_pending_updates
+
+
+class FakeDispatcher:
+    def __init__(self, stubs: dict) -> None:
+        self.stubs = stubs
+        self.routers = []
+        self.polling_started = False
+
+    def include_router(self, router) -> None:
+        self.routers.append(router)
+
+    async def start_polling(self, bot, handle_signals: bool = False) -> None:
+        self.polling_started = True
+        # Даем фоновому циклу уведомлений возможность отработать до остановки polling.
+        notifications = self.stubs.get("notifications")
+        if notifications is not None:
+            await asyncio.to_thread(notifications.cycle_started.wait, 2)
+
+
+class StubRouterService:
+    def __init__(self, notifications=None) -> None:
+        self._notifications = notifications
+
+    def handle_message_reply(self, text, user_id) -> Reply:
+        return Reply(text="ок")
+
+
+class FakeNotifications:
+    def __init__(self) -> None:
+        self.owner_id = 424242
+        self.interval_seconds = 0.01
+        self.attached_sender = None
+        self.cycles = 0
+        self.cycle_started = threading.Event()
+
+    def attach_sender(self, sender) -> None:
+        self.attached_sender = sender
+
+    def run_cycle(self) -> int:
+        self.cycles += 1
+        self.cycle_started.set()
+        return 0
+
+
+@pytest.fixture
+def telegram_stubs(monkeypatch):
+    stubs: dict = {"bots": [], "dispatchers": [], "notifications": None}
+
+    class Bot(FakeBot):
+        def __init__(self, token: str) -> None:
+            super().__init__(token)
+            stubs["bots"].append(self)
+
+    class Dispatcher(FakeDispatcher):
+        def __init__(self) -> None:
+            super().__init__(stubs)
+            stubs["dispatchers"].append(self)
+
+    monkeypatch.setattr("bot.telegram.app.Bot", Bot)
+    monkeypatch.setattr("bot.telegram.app.Dispatcher", Dispatcher)
+    return stubs
+
+
+class TestRealRunBot:
+    def test_setup_mode_without_owner_id(self, telegram_stubs) -> None:
+        closed: list[int] = []
+        code = run_bot(
+            token=FAKE_TOKEN,
+            service=StubRouterService(),
+            close_service=lambda: closed.append(1),
+        )
+        assert code == 0
+        bot = telegram_stubs["bots"][0]
+        assert bot.webhook_dropped is True
+        assert bot.session.closed is True
+        dispatcher = telegram_stubs["dispatchers"][0]
+        assert dispatcher.polling_started is True
+        assert len(dispatcher.routers) == 1
+        assert closed == [1]
+
+    def test_with_owner_id_and_explicit_notifications(self, telegram_stubs) -> None:
+        notifications = FakeNotifications()
+        telegram_stubs["notifications"] = notifications
+        closed: list[int] = []
+        code = run_bot(
+            token=FAKE_TOKEN,
+            service=StubRouterService(),
+            close_service=lambda: closed.append(1),
+            notifications=notifications,
+        )
+        assert code == 0
+        assert notifications.attached_sender is not None
+        assert notifications.cycles >= 1
+        assert closed == [1]
+        assert telegram_stubs["bots"][0].session.closed is True
+
+    def test_close_service_called_when_bot_fails(self, monkeypatch) -> None:
+        def broken_bot(token):
+            raise RuntimeError("плохой токен")
+
+        monkeypatch.setattr("bot.telegram.app.Bot", broken_bot)
+        closed: list[int] = []
+        with pytest.raises(RuntimeError):
+            run_bot(
+                token=FAKE_TOKEN,
+                service=StubRouterService(),
+                close_service=lambda: closed.append(1),
+            )
+        assert closed == [1]
+
+    def test_close_service_called_when_polling_fails(
+        self, telegram_stubs, monkeypatch
+    ) -> None:
+        class FailingDispatcher(FakeDispatcher):
+            def __init__(self) -> None:
+                super().__init__(telegram_stubs)
+
+            async def start_polling(self, bot, handle_signals: bool = False):
+                raise RuntimeError("polling упал")
+
+        monkeypatch.setattr("bot.telegram.app.Dispatcher", FailingDispatcher)
+        closed: list[int] = []
+        with pytest.raises(RuntimeError):
+            run_bot(
+                token=FAKE_TOKEN,
+                service=StubRouterService(),
+                close_service=lambda: closed.append(1),
+            )
+        assert closed == [1]
+        assert telegram_stubs["bots"][0].session.closed is True

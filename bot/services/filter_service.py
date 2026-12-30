@@ -18,13 +18,16 @@
 — максимальная цена фильтра применяется ПОСЛЕ сравнения, а не в запросе:
   иначе граница цены могла бы скрыть следующий похожий лот;
 — проходят отбор только пары с разницей >= min_diff_percent фильтра;
-  сам выгодный (самый дешёвый) лот при этом отмечается в хранилище как
-  уже замеченный — повтор с той же ценой не проходит снова, а снижение
+  сам выгодный (самый дешёвый) лот при этом проверяется на новизну:
+  повтор с той же или более высокой ценой не проходит снова, а снижение
   цены того же лота проходит как новое событие.
 
+Поиск кандидатов и фиксация seen_lots разделены: ``find_new_deals`` только
+находит кандидатов, а ``commit_deals`` отмечает их после фактической доставки
+ответа. Так обрезанные или недоставленные лоты не теряются.
+
 Расписания и автоматической рассылки здесь нет (это задача 8): проверка
-выполняется вручную командой /check, а ``find_new_deals`` — готовый
-метод для будущего планировщика.
+выполняется вручную командой /check.
 """
 
 from __future__ import annotations
@@ -33,7 +36,7 @@ import logging
 import re
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Optional
+from typing import Iterable, Optional
 
 from bot.services.common import (
     INTERNAL_ERROR_TEXT,
@@ -53,6 +56,7 @@ from bot.sources.models import Lot
 from bot.storage.database import (
     MAX_FILTERS,
     FilterStorage,
+    PriceTooLargeError,
     SavedFilter,
     TooManyFiltersError,
 )
@@ -88,6 +92,65 @@ class FilterDeal:
             self.next_lot.price_nano - self.subject.price_nano,
             self.next_lot.price_nano,
         )
+
+
+class CheckResult(str):
+    """Текст /check вместе с кандидатами, из которых нужно отметить доставленные.
+
+    Это ``str``-подкласс для обратной совместимости с вызовами, которые
+    ожидают обычный текст. ``deals`` и ``deal_lines`` хранят пары «сделка —
+    её полная строка в ответе». После обрезки Telegram ``included_deals``
+    возвращает только сделки, строки которых целиком остались в ответе.
+    Сами по себе кандидаты в базу не записываются.
+    """
+
+    deals: tuple[FilterDeal, ...]
+    deal_lines: tuple[str, ...]
+
+    def __new__(
+        cls,
+        text: str,
+        *,
+        deals: Iterable[FilterDeal] = (),
+        deal_lines: Iterable[str] = (),
+    ) -> "CheckResult":
+        instance = super().__new__(cls, text)
+        instance.deals = tuple(deals)
+        instance.deal_lines = tuple(deal_lines)
+        if len(instance.deals) != len(instance.deal_lines):
+            raise ValueError("для каждой сделки /check нужна своя строка")
+        return instance
+
+    @property
+    def text(self) -> str:
+        """Обычный ``str`` для маршрутизатора и старых вызовов."""
+        return str(self)
+
+    def included_deals(self, text: str) -> tuple[FilterDeal, ...]:
+        """Выбрать сделки, полные строки которых есть в фактическом ответе.
+
+        Поиск идёт по порядку ответа, поэтому одинаковые строки не путают
+        разные лоты. Если строка обрезана или отсутствует, она и все следующие
+        сделки не помечаются: повторный /check покажет их заново.
+        """
+        included: list[FilterDeal] = []
+        cursor = 0
+        for deal, line in zip(self.deals, self.deal_lines):
+            # Ищем именно целую строку, а не подстроку внутри другого лота
+            # или служебного текста с таким же названием.
+            position = text.find(line, cursor)
+            while position >= 0:
+                end = position + len(line)
+                starts_line = position == 0 or text[position - 1] == "\n"
+                ends_line = end == len(text) or text[end] == "\n"
+                if starts_line and ends_line:
+                    break
+                position = text.find(line, position + 1)
+            if position < 0:
+                break
+            included.append(deal)
+            cursor = position + len(line)
+        return tuple(included)
 
 
 def _diff_percent_decimal(subject_price_nano: int, next_price_nano: int) -> Decimal:
@@ -242,6 +305,8 @@ class FilterService:
             return f"⚠️ {error}"
         except TooManyFiltersError as error:
             return f"⚠️ {error}"
+        except PriceTooLargeError as error:
+            return f"⚠️ {error}"
         except SourceError as error:
             return source_error_text(error)
         except Exception:
@@ -342,12 +407,13 @@ class FilterService:
     # -- отбор выгодных лотов -----------------------------------------------------
 
     def find_new_deals(self, saved_filter: SavedFilter) -> list[FilterDeal]:
-        """Отобрать новые выгодные лоты по сохранённому фильтру.
+        """Найти новые выгодные лоты, не записывая их в хранилище.
 
         Возвращает список FilterDeal (самый дешёвый лот группы + следующий
-        похожий + точная разница). Каждый возвращённый лот уже отмечен
-        в хранилище как замеченный: повторная проверка того же лота с той
-        же ценой его не вернёт, а снижение цены — вернёт как новое событие.
+        похожий + точная разница). Фиксация seen_lots выполняется отдельным
+        методом ``commit_deals`` после доставки ответа. Правило новизны то же,
+        что у автоматических уведомлений: цена ниже минимальной уже замеченной
+        цены лота либо лот ещё не замечался.
         Ошибки источника (SourceError) передаются вызывающему.
         """
         deduped = self._load_lots(saved_filter)
@@ -379,13 +445,10 @@ class FilterService:
                 and subject.price_nano > saved_filter.max_price_nano
             ):
                 continue
-            is_new = self._storage.check_and_mark_seen(
-                filter_id=saved_filter.id,
-                marketplace=subject.marketplace,
-                external_id=subject.external_id,
-                price_nano=subject.price_nano,
-            )
-            if not is_new:
+            # Только проверка новизны (без записи): запись — в commit_deals.
+            if not self._storage.is_new_lot(
+                subject.marketplace, subject.external_id, subject.price_nano
+            ):
                 continue
             deals.append(
                 FilterDeal(
@@ -396,6 +459,21 @@ class FilterService:
                 )
             )
         return deals
+
+    def commit_deals(self, deals: Iterable[FilterDeal]) -> None:
+        """Отметить только реально доставленные сделки в seen_lots.
+
+        Метод вызывается после успешной отправки ответа в Telegram. При ошибке
+        отправки он не вызывается, поэтому лоты остаются новыми и появятся при
+        следующей проверке.
+        """
+        for deal in deals:
+            self._storage.check_and_mark_seen(
+                filter_id=deal.saved_filter.id,
+                marketplace=deal.subject.marketplace,
+                external_id=deal.subject.external_id,
+                price_nano=deal.subject.price_nano,
+            )
 
     def _load_lots(self, saved_filter: SavedFilter) -> list[Lot]:
         """Загрузить лоты фильтра страницами по 20 (не больше FILTER_MAX_PAGES).
@@ -427,42 +505,68 @@ class FilterService:
 
     # -- /check (ручная проверка, без расписания) --------------------------------
 
-    def check_filters(self, args: str) -> str:
+    def check_filters(self, args: str) -> CheckResult:
         """Ручная проверка фильтров: /check (все) или /check ID (один).
 
-        Показывает только НОВЫЕ выгодные лоты (повторы отсекает хранилище).
-        Расписание и автоматическая рассылка — задача 8, здесь их нет.
+        Показывает только НОВЫЕ выгодные лоты. Кандидаты не отмечаются
+        замеченными здесь: маршрутизатор получит ``CheckResult`` с их полными
+        строками, а фиксация произойдёт после доставки ответа в Telegram.
         """
-        text = self._check_filters(args)
-        return with_deal_disclaimer(text)
+        return self._check_filters(args)
 
-    def _check_filters(self, args: str) -> str:
+    @staticmethod
+    def _deal_line(deal: FilterDeal) -> str:
+        """Полная строка одной сделки в ответе /check."""
+        return (
+            f"• {_lot_title(deal.subject)} — "
+            f"{format_ton(deal.subject.price_nano)} TON "
+            f"({deal.subject.marketplace}); следующий похожий: "
+            f"{format_ton(deal.next_lot.price_nano)} TON "
+            f"({deal.next_lot.marketplace}), разница "
+            f"{deal.difference_text}%"
+        )
+
+    @staticmethod
+    def _check_result(
+        text: str,
+        *,
+        deals: Iterable[FilterDeal] = (),
+        deal_lines: Iterable[str] = (),
+    ) -> CheckResult:
+        """Сформировать результат с обязательной оговоркой /deal."""
+        return CheckResult(
+            with_deal_disclaimer(text), deals=deals, deal_lines=deal_lines
+        )
+
+    def _check_filters(self, args: str) -> CheckResult:
         try:
             cleaned = (args or "").strip()
             if cleaned:
                 filter_id = _parse_filter_id(cleaned, command="/check")
                 saved = self._storage.get_filter(filter_id)
                 if saved is None:
-                    return (
+                    return self._check_result(
                         f"⚠️ Фильтра с ID={filter_id} нет. Список: /filters"
                     )
                 targets = [saved]
             else:
                 targets = self._storage.list_filters()
         except SearchCommandError as error:
-            return f"⚠️ {error}"
+            return self._check_result(f"⚠️ {error}")
         except Exception:
             logger.exception("внутренняя ошибка при подготовке /check")
-            return INTERNAL_ERROR_TEXT
+            return self._check_result(INTERNAL_ERROR_TEXT)
 
         if not targets:
-            return (
+            return self._check_result(
                 "Сохранённых фильтров пока нет — проверять нечего.\n"
                 f"Добавить фильтр: {_ADD_EXAMPLE}"
             )
 
         try:
             sections: list[str] = []
+            candidates: list[FilterDeal] = []
+            candidate_lines: list[str] = []
             total_new = 0
             for saved in targets:
                 header = f"Фильтр ID={saved.id} ({_describe_filter(saved)}):"
@@ -470,11 +574,13 @@ class FilterService:
                     deals = self.find_new_deals(saved)
                 except SourceError as error:
                     # Ошибка одного фильтра не должна выбрасывать из ответа
-                    # уже найденные (и отмеченные в базе) лоты предыдущих:
-                    # иначе эти лоты потеряются из виду навсегда.
+                    # уже найденные лоты предыдущих: иначе они потеряются.
                     sections.append(
                         f"{header} не удалось проверить: {source_error_text(error)}"
                     )
+                    continue
+                except PriceTooLargeError as error:
+                    sections.append(f"{header} {error}")
                     continue
                 total_new += len(deals)
                 if not deals:
@@ -482,20 +588,16 @@ class FilterService:
                     continue
                 lines = [f"{header} найдено новых: {len(deals)}."]
                 for deal in deals:
-                    lines.append(
-                        f"• {_lot_title(deal.subject)} — "
-                        f"{format_ton(deal.subject.price_nano)} TON "
-                        f"({deal.subject.marketplace}); следующий похожий: "
-                        f"{format_ton(deal.next_lot.price_nano)} TON "
-                        f"({deal.next_lot.marketplace}), разница "
-                        f"{deal.difference_text}%"
-                    )
+                    line = self._deal_line(deal)
+                    lines.append(line)
+                    candidates.append(deal)
+                    candidate_lines.append(line)
                 sections.append("\n".join(lines))
         except SourceError as error:
-            return source_error_text(error)
+            return self._check_result(source_error_text(error))
         except Exception:
             logger.exception("внутренняя ошибка при обработке /check")
-            return INTERNAL_ERROR_TEXT
+            return self._check_result(INTERNAL_ERROR_TEXT)
 
         if total_new == 0:
             headline = "🔎 Проверка фильтров: новых выгодных лотов не найдено."
@@ -503,4 +605,8 @@ class FilterService:
             headline = (
                 f"🔎 Проверка фильтров: найдено новых выгодных лотов: {total_new}."
             )
-        return "\n".join([headline, *sections])
+        return self._check_result(
+            "\n".join([headline, *sections]),
+            deals=candidates,
+            deal_lines=candidate_lines,
+        )

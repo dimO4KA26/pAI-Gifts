@@ -12,6 +12,7 @@ import logging
 import math
 import os
 import re
+import sqlite3
 import sys
 from pathlib import Path
 from typing import NoReturn
@@ -63,6 +64,18 @@ _NETWORK_INSTRUCTION = (
     "Проверьте интернет и запустите бота снова."
 )
 
+_ENV_READ_INSTRUCTION = (
+    "Не удалось прочитать файл .env: {error}\n"
+    "Проверьте, что файл .env существует, доступен для чтения и сохранён "
+    "в кодировке UTF-8, затем запустите бота снова."
+)
+
+_DB_OPEN_INSTRUCTION = (
+    "Не удалось открыть или создать базу данных data/bot.db: {error}\n"
+    "Проверьте, что папка проекта доступна для записи и файл data/bot.db "
+    "не повреждён, затем запустите бота снова."
+)
+
 
 def _looks_like_bot_token(token: str) -> bool:
     return bool(_TOKEN_PATTERN.fullmatch(token))
@@ -74,7 +87,13 @@ def main() -> int:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    load_dotenv()
+    try:
+        load_dotenv()
+    except (OSError, UnicodeError, ValueError) as exc:
+        # Некорректная кодировка .env (например, не UTF-8) и сбой чтения —
+        # понятное сообщение и код 1, без traceback.
+        print(_ENV_READ_INSTRUCTION.format(error=exc))
+        return 1
     token = (os.getenv("BOT_TOKEN") or "").strip()
     owner_id_text = os.getenv("OWNER_ID")
     # X_AUTH_KEY — необязательный ключ доступа Thermos; пусто = не отправлять.
@@ -101,57 +120,91 @@ def main() -> int:
     from bot.storage.database import FilterStorage
     from bot.telegram.app import run_bot
 
-    source = ThermosSource(auth_key=auth_key)
     # Хранилище фильтров: база SQLite в data/bot.db (папка создаётся сама,
     # в репозиторий не попадает). Закрывается в finally ниже при любом выходе.
-    storage = FilterStorage(Path("data") / "bot.db")
-    access = AccessPolicy(owner_id_text)
-    if owner_id_text is not None and owner_id_text.strip() and access.owner_id is None:
-        print(
-            "ВНИМАНИЕ: OWNER_ID в .env задан, но это не число — бот работает "
-            "в режиме настройки (на /start покажет ваш ID)."
-        )
-    filter_service = FilterService(source, storage)
-    notifications = None
     try:
-        interval = float(os.getenv("CHECK_INTERVAL_SECONDS") or "60")
-        max_hour = int(os.getenv("MAX_NOTIFICATIONS_PER_HOUR") or "10")
-        if not math.isfinite(interval) or interval <= 0 or max_hour <= 0:
-            raise ValueError("значения должны быть конечными числами больше 0")
-    except ValueError as exc:
-        print(
-            f"ВНИМАНИЕ: не удалось прочитать CHECK_INTERVAL_SECONDS или "
-            f"MAX_NOTIFICATIONS_PER_HOUR: {exc}. Фоновый цикл не запущен."
-        )
-    else:
-        if access.owner_id is not None:
-            notifications = NotificationService(
-                source, storage, None, settings=NotificationSettings(interval, max_hour),
-                owner_id=access.owner_id,
-            )
-    router_service = MessageRouter(
-        access=access,
-        gift_service=GiftService(source),
-        filter_service=filter_service,
-        notification_service=notifications,
-    )
+        storage = FilterStorage(Path("data") / "bot.db")
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        # Нет прав на запись, путь занят папкой, битый файл базы и т.п. —
+        # понятное сообщение и код 1, без traceback.
+        print(_DB_OPEN_INSTRUCTION.format(error=exc))
+        return 1
+
+    source = None
+    source_close_called = False
+
+    def close_source() -> None:
+        """Закрыть источник не более одного раза на любой пути запуска."""
+        nonlocal source_close_called
+        if source is None or source_close_called:
+            return
+        source_close_called = True
+        try:
+            source.close()
+        except Exception:  # noqa: BLE001 — cleanup не должен ронять запуск
+            logging.getLogger(__name__).exception("не удалось закрыть источник")
 
     try:
-        return run_bot(token=token, service=router_service, close_service=source.close)
-    except KeyboardInterrupt:
-        print("\nБот остановлен.")
-        return 0
-    except TokenValidationError:
-        print(_BAD_TOKEN_INSTRUCTION)
-        return 1
-    except TelegramUnauthorizedError:
-        print(_UNAUTHORIZED_INSTRUCTION)
-        return 1
-    except TelegramNetworkError:
-        print(_NETWORK_INSTRUCTION)
-        return 1
+        source = ThermosSource(auth_key=auth_key)
+        access = AccessPolicy(owner_id_text)
+        if owner_id_text is not None and owner_id_text.strip() and access.owner_id is None:
+            print(
+                "ВНИМАНИЕ: OWNER_ID в .env задан, но это не число — бот работает "
+                "в режиме настройки (на /start покажет ваш ID)."
+            )
+        filter_service = FilterService(source, storage)
+        notifications = None
+        try:
+            interval = float(os.getenv("CHECK_INTERVAL_SECONDS") or "60")
+            max_hour = int(os.getenv("MAX_NOTIFICATIONS_PER_HOUR") or "10")
+            if not math.isfinite(interval) or interval <= 0 or max_hour <= 0:
+                raise ValueError("значения должны быть конечными числами больше 0")
+        except ValueError as exc:
+            print(
+                f"ВНИМАНИЕ: не удалось прочитать CHECK_INTERVAL_SECONDS или "
+                f"MAX_NOTIFICATIONS_PER_HOUR: {exc}. Фоновый цикл не запущен."
+            )
+        else:
+            if access.owner_id is not None:
+                notifications = NotificationService(
+                    source, storage, None, settings=NotificationSettings(interval, max_hour),
+                    owner_id=access.owner_id,
+                )
+        router_service = MessageRouter(
+            access=access,
+            gift_service=GiftService(source),
+            filter_service=filter_service,
+            notification_service=notifications,
+        )
+
+        try:
+            # Сервис уведомлений передаётся явно: его же run_bot запустит
+            # фоновым циклом внутри polling.
+            return run_bot(
+                token=token,
+                service=router_service,
+                close_service=close_source,
+                notifications=notifications,
+            )
+        except KeyboardInterrupt:
+            print("\nБот остановлен.")
+            return 0
+        except TokenValidationError:
+            print(_BAD_TOKEN_INSTRUCTION)
+            return 1
+        except TelegramUnauthorizedError:
+            print(_UNAUTHORIZED_INSTRUCTION)
+            return 1
+        except TelegramNetworkError:
+            print(_NETWORK_INSTRUCTION)
+            return 1
     finally:
-        storage.close()
+        # Закрываем уже открытые ресурсы при любом выходе, в том числе если
+        # run_bot был подменён двойником и не вызвал close_service.
+        try:
+            close_source()
+        finally:
+            storage.close()
 
 
 def _run() -> NoReturn:

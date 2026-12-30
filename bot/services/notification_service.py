@@ -166,11 +166,14 @@ class NotificationService:
             if not self._sender.send(reply.text, reply.buttons):
                 logger.warning("Telegram не принял уведомление; лот не отмечен отправленным")
                 continue
+            # Только после успешной отправки: sent_notifications и минимум
+            # замеченной цены в seen_lots обновляются одной транзакцией.
             self._storage.mark_sent(
                 marketplace=deal.subject.marketplace,
                 external_id=deal.subject.external_id,
                 price_nano=deal.subject.price_nano,
                 sent_at_epoch=int(self._now().timestamp()),
+                filter_id=saved.id,
             )
             sent += 1
         return sent
