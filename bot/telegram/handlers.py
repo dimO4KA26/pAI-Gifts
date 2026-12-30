@@ -55,18 +55,24 @@ async def handle_message(message: Message, service: MessageService) -> None:
         service.handle_message_reply, message.text, user_id
     )
     markup = _build_reply_markup(reply)
-    if markup is None:
-        sent = await message.answer(reply.text)
-    else:
-        sent = await message.answer(reply.text, reply_markup=markup)
-    # Некоторые двойники и обёртки могут сигнализировать об ошибке False.
-    # При исключении answer() следующая строка не выполнится вообще.
-    if sent is False:
-        return
-    # Доставка подтверждена: теперь можно зафиксировать показанные лоты.
-    deliver = getattr(reply, "deliver", None)
-    if deliver is not None:
-        deliver()
+    try:
+        if markup is None:
+            sent = await message.answer(reply.text)
+        else:
+            sent = await message.answer(reply.text, reply_markup=markup)
+        # Некоторые двойники и обёртки могут сигнализировать об ошибке False.
+        if sent is False:
+            return
+        # Доставка подтверждена: теперь можно зафиксировать показанные лоты.
+        deliver = getattr(reply, "deliver", None)
+        if deliver is not None:
+            deliver()
+    finally:
+        # Освобождаем временные владения и при False, и при исключении
+        # answer(): недоставленный лот должен остаться доступен повторно.
+        finish = getattr(reply, "finish", None)
+        if finish is not None:
+            finish()
 
 
 def build_router(service: MessageService) -> Router:

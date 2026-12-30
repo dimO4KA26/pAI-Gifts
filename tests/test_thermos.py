@@ -129,6 +129,25 @@ class TestSearchLots:
         assert body["price_range"] == {"min": "1000000000", "max": "2000000000"}
 
 
+class TestPaginationValidation:
+    def test_page_and_per_page_are_validated_before_http(self):
+        source, recording, _ = make_source(
+            [json_response(load_sample("search_empty.json"))]
+        )
+        invalid = [
+            SearchFilters(page=0),
+            SearchFilters(page=-1),
+            SearchFilters(per_page=0),
+            SearchFilters(per_page=21),
+            SearchFilters(page=True),
+            SearchFilters(per_page=1.5),
+        ]
+        for filters in invalid:
+            with pytest.raises(SourceConfigError):
+                source.search_lots(filters)
+        assert recording.requests == []
+
+
 class TestGetLot:
     def test_success(self) -> None:
         source, recording, _ = make_source(
@@ -349,6 +368,24 @@ class TestErrors:
         # Перед каждым повтором пауза не меньше Retry-After = 7 секунд.
         assert len(clock.sleeps) == 2
         assert all(pause >= 7.0 for pause in clock.sleeps)
+
+    def test_retry_after_starts_when_slow_429_response_is_received(self) -> None:
+        clock = FakeClock()
+
+        def slow_429(request: httpx.Request) -> httpx.Response:
+            clock.advance(5.0)
+            return httpx.Response(429, text="slow", headers={"Retry-After": "7"})
+
+        source, recording, _ = make_source(
+            [slow_429, json_response(load_sample("collections.json"))],
+            clock=clock,
+            max_retries=1,
+        )
+        source.list_collections()
+        assert len(recording.requests) == 2
+        # Ответ пришёл спустя 5 секунд, поэтому ждём весь Retry-After=7,
+        # а не только оставшиеся 2 секунды от начала запроса.
+        assert clock.sleeps == [7.0]
 
     def test_retry_after_nan_inf_negative_ignored(self) -> None:
         """Мусор в Retry-After (NaN, inf, отрицательное) не берётся в паузу."""
@@ -604,6 +641,142 @@ class TestPause:
 # ---------------------------------------------------------------------------
 # X-Auth-Key только из настроек
 # ---------------------------------------------------------------------------
+
+
+class TestInterruptionAndClientLifecycle:
+    def test_stop_event_interrupts_long_pause(self):
+        import json
+        import threading
+        import time
+
+        from bot.sources.thermos import ThermosSource
+
+        stop = threading.Event()
+        client = httpx.Client(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(
+                    200,
+                    json={"items": [], "count": 0, "page": 1, "pages": 1},
+                )
+            )
+        )
+        source = ThermosSource(
+            client=client,
+            stop_event=stop,
+            min_pause_seconds=60,
+        )
+        try:
+            source.search_lots(SearchFilters())
+            errors = []
+
+            def second_request():
+                try:
+                    source.search_lots(SearchFilters())
+                except Exception as exc:  # noqa: BLE001 — проверяем тип ниже
+                    errors.append(exc)
+
+            worker = threading.Thread(target=second_request)
+            worker.start()
+            time.sleep(0.1)
+            stop.set()
+            worker.join(2)
+            assert not worker.is_alive()
+            assert len(errors) == 1
+            assert isinstance(errors[0], SourceNetworkError)
+        finally:
+            stop.set()
+            client.close()
+
+    def test_interrupt_closes_owned_client_during_active_request(self):
+        import threading
+
+        from bot.sources.thermos import ThermosSource
+
+        request_started = threading.Event()
+        release_request = threading.Event()
+        client_closed = threading.Event()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            request_started.set()
+            assert release_request.wait(2)
+            return httpx.Response(200, json={"items": [], "count": 0})
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        original_close = client.close
+
+        def close_client():
+            original_close()
+            client_closed.set()
+            release_request.set()
+
+        client.close = close_client
+        source = ThermosSource(client=client)
+        source._owns_client = True  # noqa: SLF001 — owned client для interrupt
+        errors = []
+
+        def request():
+            try:
+                source.search_lots(SearchFilters())
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        worker = threading.Thread(target=request)
+        worker.start()
+        assert request_started.wait(2)
+        source.interrupt()
+        worker.join(2)
+        assert not worker.is_alive()
+        assert client_closed.is_set()
+        assert errors and isinstance(errors[0], SourceNetworkError)
+        source.close()  # interrupt уже закрыл client, повторного ожидания нет
+
+    def test_close_waits_for_active_http_request(self):
+        import threading
+        import time
+
+        from bot.sources.thermos import ThermosSource
+
+        request_started = threading.Event()
+        release_request = threading.Event()
+        client_closed = threading.Event()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            request_started.set()
+            assert release_request.wait(2)
+            return httpx.Response(200, json={"items": [], "count": 0})
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        original_close = client.close
+
+        def close_client():
+            original_close()
+            client_closed.set()
+
+        client.close = close_client
+        source = ThermosSource(client=client)
+        source._owns_client = True  # noqa: SLF001 — проверяем ownership close()
+        errors = []
+
+        def request():
+            try:
+                source.search_lots(SearchFilters())
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        worker = threading.Thread(target=request)
+        worker.start()
+        assert request_started.wait(2)
+        closer = threading.Thread(target=source.close)
+        closer.start()
+        time.sleep(0.1)
+        assert not client_closed.is_set()
+        release_request.set()
+        worker.join(2)
+        closer.join(2)
+        assert not worker.is_alive()
+        assert not closer.is_alive()
+        assert client_closed.is_set()
+        assert errors and isinstance(errors[0], SourceNetworkError)
 
 
 class TestAuthKey:

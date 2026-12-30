@@ -13,6 +13,31 @@
 - Проверки: `.venv/bin/python -m pytest tests/ -q` — **479 passed**; `compileall` и `git diff --check` пройдены. Тесты используют двойники, без живой сети и Telegram.
 - Не проверено: живой Telegram, Windows и macOS.
 
+### v1.0.1 (часть 2) — 2026-12-30
+
+- Закрыты независимые замечания по надежности без v2-функций и wholesale rewrite:
+  ручной `/check` и автоцикл используют временные владения лотов, пауза проверяется
+  перед фильтрами, GET и отправкой; SQLite-транзакции не удерживаются во время сети.
+- `/status` разводит 404, GET-сбои и отказ доставки; добавлены pausable stop-event,
+  bounded sender wait/cancellation и daemon adapter для фонового цикла, чтобы Ctrl+C
+  не зависал на non-daemon `asyncio.to_thread`.
+- Thermos: Retry-After отсчитывается от получения 429, проверяются `page/per_page`,
+  owned HTTP client прерывается при shutdown. Пробник принимает только целые нанотоны.
+- `/deal`, `/check` и уведомления используют общий отбор: локальная коллекция до
+  дедупликации, collection в group key, fallback `(marketplace, external_id)` без номера,
+  неизвестные модели не образуют пару, честные неполные выборки и buy-order scope.
+- Исправлены тексты/примеры, tiny percent, `/help`, disabled `/status`, список команд,
+  `start.bat` (CRLF сохранён) и documentation. Добавлены regression tests для race,
+  pause during GET, Retry-After, None models, foreign collections и public sender.
+- Проверки: `.venv/bin/python -m pytest tests/ -q` — **541 passed in 4.26s**;
+  финальный `python3 -m pytest tests/ -v` (через `.venv`) — **541 passed in 4.32s**.
+  `python3 -m compileall -q bot tests`, `bash -n start.sh` и `git diff --check`
+  завершились с кодом 0.
+- Не проверено: живой Telegram/polling и живой Thermos из песочницы; реальный
+  `start.bat` на Windows/cmd.exe; реальный Ctrl+C на Windows/Linux и длительную
+  работу под нагрузкой; настоящие Flood-wait/Retry-After ответы и реальные лимиты API.
+  Все эти сценарии проверены только двойниками/образцами, без выдуманных живых данных.
+
 Задача 1 — каркас проекта и память в файлах:
 
 - Папки-слои: `bot/telegram/` (только приём и отправка сообщений), `bot/services/` (логика), `bot/sources/` (отдельный модуль на источник с общим интерфейсом), `bot/storage/` (база), а также `tests/` (автоматические проверки) и `docs/` (документы). В каждой папке с кодом лежит служебный файл `__init__.py` без логики — только чтобы папку можно было подключать.

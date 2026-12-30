@@ -3,7 +3,7 @@
 Формат — та же простая логика «ключ=значение через точку с запятой», что
 у /search (см. bot/services/search_parsing.py):
 
-    /add Xmas Stocking; модель=Snow; фон=Red; до=10.5; разница=15
+    /add Xmas Stocking; разница=15
 
 Первое слово после /add — коллекция, она обязательна. Остальное
 необязательно, порядок любой, регистр ключей не важен. «до» пишется в TON
@@ -50,7 +50,7 @@ _PERCENT_PATTERN = re.compile(r"^\d+(?:[.,]\d+)?$")
 _MIN_DIFF_PERCENT_EXCLUSIVE = Decimal("0")
 _MAX_DIFF_PERCENT = Decimal("99")
 
-_EXAMPLE = "/add Xmas Stocking; модель=Snow; до=10; разница=15"
+_EXAMPLE = "/add Xmas Stocking; разница=15"
 
 
 @dataclass(frozen=True)

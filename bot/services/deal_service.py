@@ -50,11 +50,20 @@ from bot.services.formatting import (
     with_deal_disclaimer,
 )
 from bot.services.links import Reply, buttons_for_lots
+from bot.services.lot_selection import (
+    attr_name as _attr_name,
+    dedupe_lots as _dedupe_lots,
+    gift_key as _gift_key,
+    load_lots,
+    normalize_name as _normalize_name,
+    same_name as _same_name,
+    sample_note,
+)
 from bot.services.references import resolve_attribute, resolve_collection
 from bot.services.search_parsing import ParsedSearchCommand, parse_search_command
 from bot.sources.base import GiftSource, Ordering, SearchFilters
 from bot.sources.exceptions import SourceError
-from bot.sources.models import Attribute, BuyOrderTop, Lot
+from bot.sources.models import BuyOrderTop, Lot
 
 logger = logging.getLogger(__name__)
 
@@ -70,44 +79,6 @@ DEAL_MAX_PAGES = 5
 DEAL_BUY_ORDER_DEPTH = 1
 
 
-def _attr_name(attr: Optional[Attribute]) -> Optional[str]:
-    return attr.name if attr is not None else None
-
-
-def _same_name(left: Optional[str], right: Optional[str]) -> bool:
-    """Одинаковые ли названия (без учёта регистра). None == None."""
-    if left is None or right is None:
-        return left is None and right is None
-    return left.casefold() == right.casefold()
-
-
-def _gift_key(lot: Lot) -> Optional[tuple[str, int]]:
-    """Ключ подарка для дедупликации: коллекция + номер (если номер есть)."""
-    if lot.number is None:
-        return None
-    return (lot.collection.casefold(), lot.number)
-
-
-def _dedupe_lots(lots: list[Lot]) -> list[Lot]:
-    """Убрать дубли одного и того же подарка на разных маркетах.
-
-    Лоты приходят отсортированными по цене по возрастанию, поэтому в дубле
-    остаётся самая дешёвая копия. Лот без номера уникален — его не дедуплицируем.
-    """
-    seen: set[tuple[str, int]] = set()
-    result: list[Lot] = []
-    for lot in lots:
-        key = _gift_key(lot)
-        if key is None:
-            result.append(lot)
-            continue
-        if key in seen:
-            continue
-        seen.add(key)
-        result.append(lot)
-    return result
-
-
 def _is_similar(
     lot: Lot,
     subject: Lot,
@@ -117,7 +88,7 @@ def _is_similar(
     requested_symbol: Optional[str],
 ) -> bool:
     """Похож ли лот на самый дешёвый: та же коллекция и модель (+ фон/символ, если заданы)."""
-    if lot.collection.casefold() != subject.collection.casefold():
+    if _normalize_name(lot.collection) != _normalize_name(subject.collection):
         return False
     if not _same_name(_attr_name(lot.model), _attr_name(subject.model)):
         return False
@@ -148,8 +119,9 @@ def _find_next_similar(
     лот — и есть следующий по цене. Лоты дешевле самого дешёвого пропускаем
     (они могли остаться ниже границы «от=...»).
     """
+    subject_key = _gift_key(subject)
     for lot in lots:
-        if lot is subject:
+        if _gift_key(lot) == subject_key:
             continue
         if lot.price_nano < subject.price_nano:
             continue
@@ -172,9 +144,11 @@ def format_percent(numerator: int, denominator: int) -> str:
     """
     if denominator <= 0:
         return "0"
-    value = (Decimal(numerator) * 100 / Decimal(denominator)).quantize(
-        Decimal("0.01"), rounding=ROUND_HALF_UP
-    )
+    raw_value = Decimal(numerator) * 100 / Decimal(denominator)
+    value = raw_value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if numerator != 0 and value == 0:
+        # Один нанотон — не равные цены: не скрываем крошечную разницу за «0%».
+        return "<0.01" if numerator > 0 else ">-0.01"
     text = format(value, "f")
     if "." in text:
         text = text.rstrip("0").rstrip(".")
@@ -193,26 +167,62 @@ def _describe_order_attrs(top: BuyOrderTop) -> Optional[str]:
     return " · ".join(parts) if parts else None
 
 
-def _order_match_label(top: BuyOrderTop, subject: Lot) -> str:
-    """Честная подпись: заявка про этот подарок или про другой атрибут коллекции."""
+def order_match_label(top: BuyOrderTop, subject: Lot) -> str:
+    """Честно описать, можно ли подтвердить заявку именно для этого лота.
+
+    «На этот подарок» допустимо только при полностью указанной заявке и
+    полностью известных атрибутах лота. Частично неизвестные атрибуты либо
+    не ограниченные поля заявки не дают такого подтверждения.
+    """
     pairs = (
-        (top.model, _attr_name(subject.model)),
-        (top.backdrop, _attr_name(subject.backdrop)),
-        (top.symbol, _attr_name(subject.symbol)),
+        ("модель", top.model, _attr_name(subject.model)),
+        ("фон", top.backdrop, _attr_name(subject.backdrop)),
+        ("символ", top.symbol, _attr_name(subject.symbol)),
     )
-    comparable = [
-        (order_value, gift_value)
-        for order_value, gift_value in pairs
+    specified = [pair for pair in pairs if pair[1] is not None]
+    if not specified:
+        return "по коллекции (без фильтра по модели/фону/символу)"
+
+    if all(order_value is not None for _name, order_value, _gift in pairs) and all(
+        gift_value is not None for _name, _order, gift_value in pairs
+    ) and all(
+        _normalize_name(order_value) == _normalize_name(gift_value)
+        for _name, order_value, gift_value in pairs
         if order_value is not None and gift_value is not None
-    ]
-    if not comparable:
-        return "по коллекции (не подтверждено, что это тот же подарок)"
-    if all(
-        order_value.casefold() == gift_value.casefold()
-        for order_value, gift_value in comparable
     ):
         return "на этот подарок"
-    return "по коллекции (другой модели/фону/символу)"
+
+    mismatches = [
+        name
+        for name, order_value, gift_value in pairs
+        if order_value is not None
+        and gift_value is not None
+        and _normalize_name(order_value) != _normalize_name(gift_value)
+    ]
+    unknown_lot = [name for name, _order, gift_value in pairs if gift_value is None]
+    unrestricted = [
+        name
+        for name, order_value, gift_value in pairs
+        if order_value is None and gift_value is not None
+    ]
+    details: list[str] = []
+    if mismatches:
+        details.append("НЕ совпадает с лотом: " + "/".join(mismatches))
+    if unknown_lot:
+        details.append(
+            "не подтверждено: у лота неизвестны " + "/".join(unknown_lot)
+        )
+    if unrestricted:
+        details.append(
+            "не подтверждено: заявка не ограничена " + "/".join(unrestricted)
+        )
+    if not details:
+        details.append("не подтверждено: атрибуты заявки и лота не совпадают полностью")
+    return "по коллекции (" + "; ".join(details) + ")"
+
+
+# Старое приватное имя оставлено для совместимости с ранее написанными тестами.
+_order_match_label = order_match_label
 
 
 class DealService:
@@ -287,8 +297,8 @@ class DealService:
         notes = list(parsed.notes)
         if parsed.markets:
             notes.append(
-                "ℹ️ Сравнение идёт по всем площадкам: фильтр «маркет=...» "
-                "не сужает поиск следующего похожего лота."
+                "ℹ️ «маркет=...» применён к выбору основного лота; "
+                "следующий похожий ищется отдельно по всем площадкам."
             )
         if parsed.price_max_nano is not None:
             notes.append(
@@ -296,55 +306,85 @@ class DealService:
                 "следующий похожий лот может быть дороже."
             )
 
-        # Важно: без фильтра цены и без сужения до одного маркета — иначе
-        # «до=...» и «маркет=...» могли бы скрыть следующий похожий лот.
-        # Живой API принимает не больше 20 лотов на страницу (больше → HTTP 400),
-        # поэтому страницами по 20, не больше DEAL_MAX_PAGES (в сумме 100 лотов).
-        all_lots: list[Lot] = []
-        hit_page_cap = True
-        for page in range(1, DEAL_MAX_PAGES + 1):
-            filters = SearchFilters(
-                collection=collection_name,
-                model=model,
-                backdrop=backdrop,
-                symbol=symbol,
-                number=parsed.number,
-                ordering=Ordering.PRICE_ASC,
-                page=page,
+        requested_markets = (
+            {_normalize_name(market) for market in parsed.markets}
+            if parsed.markets
+            else None
+        )
+
+        # Одна широкая выборка: price и маркет не уходят в запрос, чтобы не
+        # скрыть следующий похожий лот. Маркет применяется локально только к
+        # выбору основного лота, а следующий ищется во всём полученном списке.
+        filters = SearchFilters(
+            collection=collection_name,
+            model=model,
+            backdrop=backdrop,
+            symbol=symbol,
+            number=parsed.number,
+            ordering=Ordering.PRICE_ASC,
+            page=1,
+            per_page=DEAL_SEARCH_PER_PAGE,
+        )
+        loaded = load_lots(
+            self._source,
+            filters,
+            max_pages=DEAL_MAX_PAGES,
+            per_page=DEAL_SEARCH_PER_PAGE,
+        )
+
+        def matches_request(lot: Lot, *, for_subject: bool = False) -> bool:
+            # Локальная проверка обязательна: источник/кэш может вернуть
+            # чужую коллекцию или лишние атрибуты. Проверка выполняется до дедупликации.
+            if _normalize_name(lot.collection) != _normalize_name(collection_name):
+                return False
+            if parsed.number is not None and lot.number != parsed.number:
+                return False
+            if for_subject and requested_markets is not None:
+                if _normalize_name(lot.marketplace) not in requested_markets:
+                    return False
+            if model is not None and not _same_name(_attr_name(lot.model), model):
+                return False
+            if backdrop is not None and not _same_name(_attr_name(lot.backdrop), backdrop):
+                return False
+            if symbol is not None and not _same_name(_attr_name(lot.symbol), symbol):
+                return False
+            return True
+
+        subject_matching = [
+            lot for lot in loaded.items if matches_request(lot, for_subject=True)
+        ]
+        subject_deduped = _dedupe_lots(subject_matching)
+        # Следующий похожий иском без ограничения маркетом.
+        next_deduped = _dedupe_lots(
+            [lot for lot in loaded.items if matches_request(lot)]
+        )
+        notes.append(
+            sample_note(
+                viewed=len(loaded.items),
+                unique=len(next_deduped),
+                page_cap_hit=loaded.page_cap_hit,
+                max_pages=DEAL_MAX_PAGES,
                 per_page=DEAL_SEARCH_PER_PAGE,
             )
-            result = self._source.search_lots(filters)
-            all_lots.extend(result.items)
-            if not result.items:
-                # Пустая страница — конца выдачи достигнуто.
-                hit_page_cap = False
-                break
-            if result.pages is not None and page >= result.pages:
-                # Загрузилась вся выдача по страницам.
-                hit_page_cap = False
-                break
+        )
 
-        # Сливаем страницы, пересортировываем по цене (int) — API не гарантирует
-        # строгий порядок PRICE_ASC между маркетами, и источник пересортировывает
-        # только внутри страницы.
-        lots = sorted(all_lots, key=lambda lot: lot.price_nano)
-        deduped = _dedupe_lots(lots)
-        if not deduped:
-            return EMPTY_RESULT_TEXT, None, None
+        def with_notes(text: str) -> str:
+            return "\n\n".join([*notes, text]) if notes else text
 
-        candidates = [lot for lot in deduped if _within_price(lot, parsed)]
+        if not subject_deduped:
+            return with_notes(EMPTY_RESULT_TEXT), None, None
+
+        candidates = [lot for lot in subject_deduped if _within_price(lot, parsed)]
         if not candidates:
-            return (
+            return with_notes(
                 "Найдены лоты, но ни один не попадает в заданный диапазон цен "
                 "(от=... / до=...). Попробуйте поднять границу «до» или убрать "
-                "фильтр цены.",
-                None,
-                None,
-            )
+                "фильтр цены."
+            ), None, None
 
         subject = candidates[0]
         next_lot = _find_next_similar(
-            deduped,
+            next_deduped,
             subject,
             requested_model=model,
             requested_backdrop=backdrop,
@@ -355,15 +395,6 @@ class DealService:
         if next_lot is not None:
             difference = format_percent(
                 next_lot.price_nano - subject.price_nano, next_lot.price_nano
-            )
-
-        if hit_page_cap and next_lot is None:
-            # Не утверждаем, что похожие лоты отсутствуют во всей коллекции:
-            # проверить до конца мы не можем (лимит страниц и лимит per_page).
-            notes.append(
-                f"ℹ️ Проверено первые {len(all_lots)} лотов "
-                f"(до {DEAL_MAX_PAGES} страниц по {DEAL_SEARCH_PER_PAGE}). "
-                "Дальнейшая проверка не выполнялась — похожие лоты могут быть глубже."
             )
 
         buy_order_text = self._buy_order_text(
@@ -413,6 +444,11 @@ class DealService:
 
         top = result.top
         if top is None:
+            if result.levels:
+                return (
+                    f"Заявка на покупку: есть уровни заявок ({len(result.levels)}), "
+                    "но лучшая заявка (top) не пришла; точную лучшую заявку не определяем."
+                )
             return "Заявка на покупку: нет (заявок на покупку не найдено)."
 
         price = format_ton(top.price_nano)

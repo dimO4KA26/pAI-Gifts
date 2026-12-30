@@ -1,0 +1,43 @@
+{
+  "items": [
+    {
+      "external_id": "tama-001",
+      "marketplace": "THERMOS",
+      "collection": "Tama Gadget",
+      "model": {"name": "Vivid Sky", "rarity_per_mille": 15},
+      "number": 101,
+      "price": "7650000000",
+      "address": null
+    },
+    {
+      "external_id": "tama-002",
+      "marketplace": "THERMOS",
+      "collection": "Tama Gadget",
+      "model": {"name": "Vivid Sky", "rarity_per_mille": 15},
+      "number": 102,
+      "price": "7782600000",
+      "address": null
+    },
+    {
+      "external_id": "tama-003",
+      "marketplace": "MRKT",
+      "collection": "Tama Gadget",
+      "model": {"name": "Vivid Sky", "rarity_per_mille": 15},
+      "number": 103,
+      "price": "8139600000",
+      "address": null
+    },
+    {
+      "external_id": "tama-004",
+      "marketplace": "MRKT",
+      "collection": "Tama Gadget",
+      "model": {"name": "Vivid Sky", "rarity_per_mille": 15},
+      "number": 104,
+      "price": "8171700000",
+      "address": null
+    }
+  ],
+  "count": 4,
+  "page": 1,
+  "pages": 1
+}

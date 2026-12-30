@@ -203,6 +203,9 @@ class FilterStorage:
             self._path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._closed = False
+        # Временные владения лотами для ручной и автоматической проверки.
+        # Это только память процесса: сетевые вызовы не держат SQLite-транзакцию.
+        self._deal_claims: dict[tuple[str, str, int], object] = {}
         self._connection = sqlite3.connect(
             str(self._path), check_same_thread=False
         )
@@ -426,6 +429,59 @@ class FilterStorage:
             ).fetchone()
         min_seen = row["min_price"]
         return min_seen is None or clean_price < int(min_seen)
+
+    @staticmethod
+    def _deal_claim_key(marketplace: str, external_id: str, price_nano: int) -> tuple[str, str, int]:
+        clean_market = (marketplace or "").strip()
+        clean_external = (external_id or "").strip()
+        if not clean_market or not clean_external:
+            raise ValueError("у лота должны быть marketplace и external_id")
+        clean_price = _validate_price_nano(price_nano)
+        assert clean_price is not None
+        return clean_market, clean_external, clean_price
+
+    def claim_deal(
+        self, marketplace: str, external_id: str, price_nano: int, *, owner: object
+    ) -> bool:
+        """Атомарно взять временное владение лотом между проверкой и отправкой.
+
+        ``owner`` — уникальный объект вызывающего. Повторный вызов с тем же
+        владельцем идемпотентен; другой владелец получает False. Блокировка
+        защищает только словарь, поэтому HTTP/Telegram запросы вне неё.
+        """
+        key = self._deal_claim_key(marketplace, external_id, price_nano)
+        with self._lock:
+            current = self._deal_claims.get(key)
+            if current is not None and current is not owner:
+                return False
+            self._deal_claims[key] = owner
+            return True
+
+    def release_deal(
+        self,
+        marketplace: str,
+        external_id: str,
+        price_nano: int,
+        *,
+        owner: Optional[object] = None,
+    ) -> None:
+        """Освободить владение; чужой владелец не может снять чужую заявку."""
+        key = self._deal_claim_key(marketplace, external_id, price_nano)
+        with self._lock:
+            if owner is None or self._deal_claims.get(key) is owner:
+                self._deal_claims.pop(key, None)
+
+    def release_deals(self, keys, *, owner: object) -> None:
+        with self._lock:
+            for marketplace, external_id, price_nano in keys:
+                key = self._deal_claim_key(marketplace, external_id, price_nano)
+                if self._deal_claims.get(key) is owner:
+                    self._deal_claims.pop(key, None)
+
+    def is_deal_claimed(self, marketplace: str, external_id: str, price_nano: int) -> bool:
+        key = self._deal_claim_key(marketplace, external_id, price_nano)
+        with self._lock:
+            return key in self._deal_claims
 
     def count_seen_lots(self) -> int:
         """Сколько событий (лот+цена) уже записано как замеченные."""

@@ -9,26 +9,27 @@ from __future__ import annotations
 
 import logging
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 from typing import Callable, Optional, Protocol
 
 from bot.services.common import NowProvider, utc_now
 from bot.services.filter_service import (
+    FILTER_MAX_PAGES,
+    FILTER_SEARCH_PER_PAGE,
     FilterService,
-    _matches_filter,
 )
 from bot.services.links import Button, Reply
+from bot.services.lot_selection import sample_note
 from bot.services.ton_units import format_ton
-from bot.sources.exceptions import SourceError
+from bot.sources.exceptions import SourceError, SourceHTTPError
 from bot.storage.database import FilterStorage, SavedFilter
 
 logger = logging.getLogger(__name__)
 
 MSK = timezone(timedelta(hours=3))
-MAX_PAGES = 5
-PER_PAGE = 20
+MAX_PAGES = FILTER_MAX_PAGES
+PER_PAGE = FILTER_SEARCH_PER_PAGE
 SOURCE_FAILURE_THRESHOLD = 3
 DISCLAIMER = (
     "Разница между ценами выставления, до вычета комиссий. "
@@ -46,6 +47,17 @@ class NotificationSettings:
     max_per_hour: int = 10
 
 
+@dataclass
+class _CycleIssues:
+    """Ошибки и пропуски одного цикла, видимые затем в /status."""
+
+    errors: list[str] = field(default_factory=list)
+    source_failures: int = 0
+    get_failures: int = 0
+    delivery_failures: int = 0
+    disappeared: int = 0
+
+
 class NotificationService:
     def __init__(
         self,
@@ -56,6 +68,7 @@ class NotificationService:
         settings: NotificationSettings = NotificationSettings(),
         now_provider: NowProvider = utc_now,
         owner_id: int = 0,
+        stop_event: Optional[threading.Event] = None,
     ) -> None:
         self._owner_id = owner_id
         if settings.interval_seconds <= 0:
@@ -74,6 +87,14 @@ class NotificationService:
         self._last_error: Optional[str] = None
         self._consecutive_failures = 0
         self._failure_warning_sent = False
+        self._state_lock = threading.Lock()
+        self._stop_event = stop_event if stop_event is not None else threading.Event()
+        self._last_get_failures = 0
+        self._last_delivery_failures = 0
+        self._last_disappeared = 0
+        set_source_stop = getattr(self._source, "set_stop_event", None)
+        if callable(set_source_stop):
+            set_source_stop(self._stop_event)
 
     @property
     def owner_id(self) -> int:
@@ -86,40 +107,92 @@ class NotificationService:
     def interval_seconds(self) -> float:
         return self._settings.interval_seconds
 
+    @property
+    def stop_event(self) -> threading.Event:
+        return self._stop_event
+
+    def _is_paused(self) -> bool:
+        with self._state_lock:
+            return self._paused
+
+    def _is_stopped(self) -> bool:
+        return self._stop_event.is_set()
+
+    def stop(self) -> None:
+        """Прервать длинные паузы и активные source/shutdown-ожидания."""
+        with self._state_lock:
+            self._paused = True
+        self._stop_event.set()
+        interrupt = getattr(self._source, "interrupt", None)
+        close = getattr(self._source, "close", None)
+        try:
+            if callable(interrupt):
+                interrupt()
+            elif callable(close):
+                close()
+        except Exception:  # noqa: BLE001 — cleanup не маскирует остановку
+            logger.exception("не удалось прервать запросы источника")
+
+    def wait_interval(self) -> bool:
+        """Ждать следующего цикла, пробуждаясь сразу при остановке."""
+        return self._stop_event.wait(self._settings.interval_seconds)
+
     def run_cycle(self) -> int:
         """Один цикл; при наложении возвращает 0. Возвращает число отправленных."""
         if not self._cycle_lock.acquire(blocking=False):
             logger.warning("цикл уведомлений уже выполняется; пропуск")
             return 0
         try:
-            if self._paused:
+            if self._is_paused() or self._is_stopped():
                 return 0
+            issues = _CycleIssues()
             try:
                 filters = self._storage.list_filters()
                 sent = 0
-                cycle_errors: list[str] = []
                 for saved in filters:
+                    # Пауза проверяется перед каждым следующим фильтром.
+                    if self._is_paused() or self._is_stopped():
+                        break
                     try:
-                        sent += self._check_filter(saved)
+                        sent += self._check_filter(saved, issues)
                     except SourceError as exc:
-                        # Сбой одного фильтра не должен отменять проверку остальных.
-                        cycle_errors.append(f"фильтр {saved.id}: {exc}")
+                        issues.errors.append(f"фильтр {saved.id}: {exc}")
+                        issues.source_failures += 1
                         logger.exception("сбой проверки фильтра %s: %s", saved.id, exc)
                     except Exception as exc:
-                        cycle_errors.append(f"фильтр {saved.id}: {exc}")
+                        issues.errors.append(f"фильтр {saved.id}: {exc}")
+                        issues.source_failures += 1
                         logger.exception("неожиданная ошибка проверки фильтра %s", saved.id)
-                if cycle_errors:
-                    self._last_error = "; ".join(cycle_errors)
+
+                # Пауза/остановка прервали цикл: не называем его успешным и
+                # не стираем предыдущий статус. Частичные ошибки всё же видны.
+                if self._is_paused() or self._is_stopped():
+                    self._last_get_failures = issues.get_failures
+                    self._last_delivery_failures = issues.delivery_failures
+                    self._last_disappeared = issues.disappeared
+                    if issues.errors:
+                        self._last_error = "; ".join(issues.errors)
+                    return sent
+                self._last_get_failures = issues.get_failures
+                self._last_delivery_failures = issues.delivery_failures
+                self._last_disappeared = issues.disappeared
+                self._last_error = "; ".join(issues.errors) if issues.errors else None
+                if issues.source_failures:
                     self._consecutive_failures += 1
                     self._warn_on_long_failure()
-                    return sent
-                self._consecutive_failures = 0
-                self._failure_warning_sent = False
-                self._last_success = self._now()
-                self._last_error = None
+                else:
+                    # Сбой доставки не называем сбоем Thermos, но ошибка
+                    # остаётся видимой в _last_error и в отдельной строке status.
+                    self._consecutive_failures = 0
+                    self._failure_warning_sent = False
+                if not issues.errors:
+                    self._last_success = self._now()
                 return sent
             except Exception as exc:
                 self._last_error = str(exc)
+                self._last_get_failures = issues.get_failures
+                self._last_delivery_failures = issues.delivery_failures
+                self._last_disappeared = issues.disappeared
                 self._consecutive_failures += 1
                 logger.exception("неожиданная ошибка цикла уведомлений")
                 self._warn_on_long_failure()
@@ -127,9 +200,26 @@ class NotificationService:
         finally:
             self._cycle_lock.release()
 
-    def _check_filter(self, saved: SavedFilter) -> int:
-        lots = self._filters._load_lots(saved)  # noqa: SLF001 — общий отбор
-        matched = [lot for lot in lots if _matches_filter(lot, saved)]
+    def _check_filter(
+        self, saved: SavedFilter, issues: Optional[_CycleIssues] = None
+    ) -> int:
+        if issues is None:
+            issues = _CycleIssues()
+        if self._is_paused() or self._is_stopped():
+            return 0
+        loaded = self._filters._load_lot_sample(saved)  # noqa: SLF001 — общий отбор
+        lots = loaded.items
+        # Коллекция и атрибуты проверяются до дедупликации и группировки.
+        matched = self._filters._matched_lots(saved, lots)  # noqa: SLF001
+        if self._is_paused() or self._is_stopped():
+            return 0
+        sample = sample_note(
+            viewed=len(lots),
+            unique=len(matched),
+            page_cap_hit=loaded.page_cap_hit,
+            max_pages=MAX_PAGES,
+            per_page=PER_PAGE,
+        )
         if not self._storage.is_filter_initialized(saved.id):
             self._storage.initialize_filter(
                 saved.id,
@@ -139,68 +229,103 @@ class NotificationService:
 
         sent = 0
         for deal in self._find_unseen_deals(saved, matched):
-            if self._sender is None:
+            if self._is_paused() or self._is_stopped():
+                break
+            sender = self._sender
+            if sender is None:
                 logger.info("отправитель уведомлений не настроен; лоты не отправляются")
                 break
-            if self._storage.is_sent(
-                deal.subject.marketplace, deal.subject.external_id, deal.subject.price_nano
-            ):
+            subject = deal.subject
+            key = (subject.marketplace, subject.external_id, subject.price_nano)
+            if self._storage.is_sent(*key):
                 continue
             if self._storage.count_sent_since(int(self._now().timestamp()) - 3600) >= self._settings.max_per_hour:
                 logger.info("лимит уведомлений в час достигнут; лишние GET-запросы не выполняются")
                 break
+            # Владение берётся ДО GET: ручной /check не сможет показать тот же
+            # лот, пока автоцикл перепроверяет и отправляет его.
+            claim_owner = object()
+            if not self._storage.claim_deal(*key, owner=claim_owner):
+                continue
             try:
-                fresh = self._source.get_lot(deal.subject.marketplace, deal.subject.external_id)
-            except SourceError as exc:
-                logger.info("лот %s не отправлен: перепроверка не удалась: %s", deal.subject.external_id, exc)
-                continue
-            if fresh.price_nano != deal.subject.price_nano:
-                logger.info(
-                    "лот %s не отправлен: цена изменилась %s -> %s",
-                    deal.subject.external_id,
-                    deal.subject.price_nano,
-                    fresh.price_nano,
+                if self._is_paused() or self._is_stopped():
+                    break
+                try:
+                    fresh = self._source.get_lot(subject.marketplace, subject.external_id)
+                except SourceHTTPError as exc:
+                    if exc.status == 404:
+                        # Нормальный случай: лот исчез. Это не сетевой сбой и
+                        # не повод писать в /status «ошибок нет» без контекста.
+                        issues.disappeared += 1
+                        logger.info("лот %s исчез (404); уведомление не отправлено", subject.external_id)
+                    else:
+                        issues.get_failures += 1
+                        issues.source_failures += 1
+                        issues.errors.append(f"GET {subject.external_id}: {exc}")
+                        logger.info("GET-перепроверка %s не удалась: %s", subject.external_id, exc)
+                    continue
+                except SourceError as exc:
+                    issues.get_failures += 1
+                    issues.source_failures += 1
+                    issues.errors.append(f"GET {subject.external_id}: {exc}")
+                    logger.info("GET-перепроверка %s не удалась: %s", subject.external_id, exc)
+                    continue
+                except Exception as exc:
+                    issues.get_failures += 1
+                    issues.source_failures += 1
+                    issues.errors.append(f"GET {subject.external_id}: {exc}")
+                    logger.exception("неожиданная ошибка GET-перепроверки %s", subject.external_id)
+                    continue
+
+                # Пауза могла наступить во время сетевого GET.
+                if self._is_paused() or self._is_stopped():
+                    break
+                if fresh.price_nano != subject.price_nano:
+                    logger.info(
+                        "лот %s не отправлен: цена изменилась %s -> %s",
+                        subject.external_id,
+                        subject.price_nano,
+                        fresh.price_nano,
+                    )
+                    continue
+                reply = self._format(deal, self._now())
+                reply = Reply(
+                    text=f"{reply.text}\n\n{sample}",
+                    buttons=reply.buttons,
                 )
-                continue
-            reply = self._format(deal, self._now())
-            if not self._sender.send(reply.text, reply.buttons):
-                logger.warning("Telegram не принял уведомление; лот не отмечен отправленным")
-                continue
-            # Только после успешной отправки: sent_notifications и минимум
-            # замеченной цены в seen_lots обновляются одной транзакцией.
-            self._storage.mark_sent(
-                marketplace=deal.subject.marketplace,
-                external_id=deal.subject.external_id,
-                price_nano=deal.subject.price_nano,
-                sent_at_epoch=int(self._now().timestamp()),
-                filter_id=saved.id,
-            )
-            sent += 1
+                # Непосредственно перед send(): форматирование тоже делает
+                # дополнительные запросы к источнику.
+                if self._is_paused() or self._is_stopped():
+                    break
+                try:
+                    delivered = sender.send(reply.text, reply.buttons)
+                except Exception as exc:
+                    issues.delivery_failures += 1
+                    issues.errors.append(f"доставка {subject.external_id}: {exc}")
+                    logger.exception("ошибка отправки уведомления %s", subject.external_id)
+                    continue
+                if not delivered:
+                    issues.delivery_failures += 1
+                    issues.errors.append(f"доставка {subject.external_id}: sender.send returned False")
+                    logger.warning("Telegram не принял уведомление; лот не отмечен отправленным")
+                    continue
+                # Только после успешной отправки: sent_notifications и минимум
+                # замеченной цены в seen_lots обновляются одной транзакцией.
+                self._storage.mark_sent(
+                    marketplace=subject.marketplace,
+                    external_id=subject.external_id,
+                    price_nano=subject.price_nano,
+                    sent_at_epoch=int(self._now().timestamp()),
+                    filter_id=saved.id,
+                )
+                sent += 1
+            finally:
+                self._storage.release_deal(*key, owner=claim_owner)
         return sent
 
     def _find_unseen_deals(self, saved: SavedFilter, matched: list):
-        from bot.services.filter_service import FilterDeal, _group_key
-
-        group_by_backdrop = saved.backdrop is not None
-        groups = {}
-        for lot in matched:
-            groups.setdefault(_group_key(lot, group_by_backdrop=group_by_backdrop), []).append(lot)
-        result = []
-        for group in groups.values():
-            if len(group) < 2:
-                continue
-            subject, next_lot = group[0], group[1]
-            if subject.price_nano == next_lot.price_nano:
-                continue
-            difference = (Decimal(next_lot.price_nano - subject.price_nano) * 100) / Decimal(next_lot.price_nano)
-            if difference < saved.min_diff_percent:
-                continue
-            if saved.max_price_nano is not None and subject.price_nano > saved.max_price_nano:
-                continue
-            if not self._storage.is_new_lot(subject.marketplace, subject.external_id, subject.price_nano):
-                continue
-            result.append(FilterDeal(saved, subject, next_lot, difference))
-        return result
+        """Тот же отбор, что у ручного /check, включая защиту от чужих лотов."""
+        return self._filters._deals_from_matched(saved, matched)  # noqa: SLF001
 
     def _format(self, deal, now: datetime) -> Reply:
         lot = deal.subject
@@ -222,35 +347,39 @@ class NotificationService:
             )
             top = order.top
             if top is None:
-                bid_text = "нет"
+                if order.levels:
+                    bid_text = (
+                        f"есть уровни заявок ({len(order.levels)}), но top не пришёл; "
+                        "лучшую заявку не определяем"
+                    )
+                else:
+                    bid_text = "нет"
             else:
                 if not any((top.model, top.backdrop, top.symbol)):
                     scope = "на всю коллекцию"
+                    attrs = ""
                 else:
-                    lot_attrs = {
-                        "модель": lot.model.name if lot.model else None,
-                        "фон": lot.backdrop.name if lot.backdrop else None,
-                        "символ": lot.symbol.name if lot.symbol else None,
+                    # Один критерий с /deal: частично неизвестные атрибуты
+                    # не превращаются в уверенное «на этот подарок».
+                    from bot.services.deal_service import order_match_label
+
+                    scope = order_match_label(top, lot)
+                    top_attrs = {
+                        "модель": top.model,
+                        "фон": top.backdrop,
+                        "символ": top.symbol,
                     }
-                    top_attrs = {"модель": top.model, "фон": top.backdrop, "символ": top.symbol}
-                    parts = [f"{name}={value or '—'}" for name, value in top_attrs.items()]
-                    mismatches = [
-                        name
-                        for name, value in top_attrs.items()
-                        if value is not None
-                        and (lot_attrs[name] or "").casefold() != value.casefold()
-                    ]
-                    scope = ", ".join(parts)
-                    if mismatches:
-                        scope += " — НЕ совпадает с лотом: " + ", ".join(mismatches)
-                bid_text = f"{format_ton(top.price_nano)} TON ({scope})"
+                    attrs = "; " + ", ".join(
+                        f"{name}={value or '—'}" for name, value in top_attrs.items()
+                    )
+                bid_text = f"{format_ton(top.price_nano)} TON ({scope}{attrs})"
         except SourceError as exc:
             logger.warning("заявка недоступна: %s", exc)
         msk = now.astimezone(MSK).strftime("%Y-%m-%d %H:%M:%S")
         text = (
-            "🔔 Выгодный лот\n"
+            "🔔 Лот ниже похожего предложения\n"
             f"Подарок: {lot.collection} #{lot.number if lot.number is not None else '—'}\n"
-            f"Модель: {lot.model.name if lot.model else '—'}\n"
+            f"Модель: {lot.model.name if lot.model else 'неизвестна'}\n"
             f"Фон: {lot.backdrop.name if lot.backdrop else '—'}\n"
             f"Маркет: {lot.marketplace}\n"
             f"Время обнаружения (МСК): {msk}\n"
@@ -266,21 +395,34 @@ class NotificationService:
         return Reply(text=text, buttons=(button,) if button else ())
 
     def _warn_on_long_failure(self) -> None:
-        if self._sender is None:
+        if self._sender is None or self._is_paused() or self._is_stopped():
             return
         if self._consecutive_failures >= SOURCE_FAILURE_THRESHOLD and not self._failure_warning_sent:
-            if self._sender.send(
-                f"⚠️ Thermos не отвечает {SOURCE_FAILURE_THRESHOLD} цикла подряд. "
-                f"Последняя ошибка: {self._last_error}", ()
-            ):
+            # Предупреждение — тоже send(): пауза должна остановить его
+            # непосредственно перед вызовом, а не только в начале цикла.
+            if self._is_paused() or self._is_stopped():
+                return
+            try:
+                delivered = self._sender.send(
+                    f"⚠️ Thermos не отвечает {SOURCE_FAILURE_THRESHOLD} цикла подряд. "
+                    f"Последняя ошибка: {self._last_error}", ()
+                )
+            except Exception as exc:
+                self._last_error = f"доставка предупреждения: {exc}"
+                return
+            if delivered:
                 self._failure_warning_sent = True
+            else:
+                self._last_error = "доставка предупреждения: sender.send вернул False"
 
     def pause(self) -> str:
-        self._paused = True
+        with self._state_lock:
+            self._paused = True
         return "Автоматическая проверка поставлена на паузу."
 
     def resume(self) -> str:
-        self._paused = False
+        with self._state_lock:
+            self._paused = False
         return "Автоматическая проверка возобновлена."
 
     def status(self) -> str:
@@ -288,9 +430,12 @@ class NotificationService:
         sent = self._storage.count_sent_since(int(self._now().timestamp()) - 3600)
         return (
             "Состояние уведомлений:\n"
-            f"Пауза: {'да' if self._paused else 'нет'}\n"
+            f"Пауза: {'да' if self._is_paused() else 'нет'}\n"
             f"Последняя удачная проверка: {last}\n"
             f"Последняя ошибка: {self._last_error or 'нет'}\n"
+            f"GET-перепроверки в последнем цикле: сбоев {self._last_get_failures}, "
+            f"исчезнувших лотов (404) — {self._last_disappeared}\n"
+            f"Ошибок доставки: {self._last_delivery_failures}\n"
             f"Отправлено за последний час: {sent} из {self._settings.max_per_hour}"
         )
 
@@ -298,7 +443,7 @@ class NotificationService:
         text = (
             "ТЕСТОВОЕ уведомление — данные условные\n"
             "ТЕСТ — данные условные\n"
-            "Подарок: Xmas Stocking #123\nМодель: Snow\nФон: Red\nМаркет: MRKT\n"
+            "Подарок: Xmas Stocking\nМодель: неизвестна\nФон: не указан\nМаркет: MRKT\n"
             f"Время обнаружения (МСК): {self._now().astimezone(MSK).strftime('%Y-%m-%d %H:%M:%S')}\n"
             "Цена: 7.65 TON\nСледующий похожий: 8.5 TON\nРазница: 10%\n"
             "Floor коллекции: 8 TON\nЛучшая заявка на покупку: 7.9 TON (на всю коллекцию)\n"

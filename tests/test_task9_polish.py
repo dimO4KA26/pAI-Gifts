@@ -43,6 +43,20 @@ class TestStartScriptsPipGuard:
         # При ошибке установки бот не запускается: выход до запуска.
         assert text.index("exit /b 1", guard_at) < bot_at
 
+    def test_start_bat_checks_venv_activation_and_preserves_bot_exit_code(self):
+        text = (ROOT / "start.bat").read_bytes().decode("utf-8").replace("\r\n", "\n")
+        venv_at = text.index("%PYTHON% -m venv .venv")
+        venv_guard = text.index("if errorlevel 1", venv_at)
+        activate_at = text.index("call .venv\\Scripts\\activate.bat")
+        activate_guard = text.index("if errorlevel 1", activate_at)
+        bot_at = text.index("\npython -m bot.main\n")
+        assert venv_at < venv_guard < activate_at
+        assert activate_at < activate_guard < bot_at
+        exit_code_at = text.index('set "BOT_EXIT_CODE=%errorlevel%"', bot_at)
+        pause_at = text.index("pause", exit_code_at)
+        exit_at = text.index("exit /b %BOT_EXIT_CODE%", pause_at)
+        assert bot_at < exit_code_at < pause_at < exit_at
+
     def test_start_bat_keeps_crlf(self):
         data = (ROOT / "start.bat").read_bytes()
         assert b"\r\n" in data

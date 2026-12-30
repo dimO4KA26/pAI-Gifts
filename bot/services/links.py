@@ -60,11 +60,17 @@ class Reply:
     text: str
     buttons: tuple[Button, ...] = ()
     on_delivered: Optional[Callable[[], None]] = None
+    on_finished: Optional[Callable[[], None]] = None
 
     def deliver(self) -> None:
         """Подтвердить доставку и выполнить последующее действие, если оно есть."""
         if self.on_delivered is not None:
             self.on_delivered()
+
+    def finish(self) -> None:
+        """Завершить попытку доставки и отпустить временные ресурсы."""
+        if self.on_finished is not None:
+            self.on_finished()
 
 
 # -- Валидация URL ----------------------------------------------------------------
