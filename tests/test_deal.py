@@ -81,6 +81,15 @@ class TestDealBasics:
         assert "6.02%" in text
         assert "следующий лот дороже" in text
 
+    def test_one_nanoton_difference_is_not_reported_as_equal(self):
+        lots = [
+            make_lot(external_id="a", number=1, price_nano=1_000_000_000),
+            make_lot(external_id="b", number=2, price_nano=1_000_000_001),
+        ]
+        text = make_service(make_source(lots)).deal("Xmas Stocking")
+        assert "<0.01%" in text
+        assert "0% — цены равны" not in text
+
     def test_shows_both_lots(self):
         lots = [
             make_lot(marketplace="MRKT", external_id="a", number=1, price_nano=7_650_000_000),
@@ -101,7 +110,7 @@ class TestDedupe:
         ]
         text = make_service(make_source(lots)).deal("Xmas Stocking")
         # Следующий похожий — другой подарок (#8), а не дубль #7 на другом маркете.
-        assert "#8" in text
+        assert "#8 —" in text
         assert "9 TON" in text
         assert "22.22%" in text
 
@@ -113,6 +122,16 @@ class TestDedupe:
         ]
         text = make_service(make_source(lots)).deal("Xmas Stocking")
         assert "7 TON (MRKT)" in text
+
+    def test_missing_number_uses_marketplace_and_external_id_fallback(self):
+        lots = [
+            make_lot(marketplace="MRKT", external_id="same", number=None, price_nano=7_000_000_000),
+            make_lot(marketplace="MRKT", external_id="same", number=None, price_nano=8_000_000_000),
+            make_lot(marketplace="TONNEL", external_id="same", number=None, price_nano=9_000_000_000),
+        ]
+        text = make_service(make_source(lots)).deal("Xmas Stocking")
+        assert "9 TON (TONNEL)" in text
+        assert "8 TON (MRKT)" not in text
 
     def test_lot_without_number_is_not_deduped(self):
         # Без номера подарок опознать нельзя — оба лота считаются разными.
@@ -179,6 +198,19 @@ class TestMarkets:
         assert filters.markets is None
         assert filters.marketplace is None
 
+    def test_market_is_local_to_subject_but_not_to_next_lot(self):
+        lots = [
+            make_lot(marketplace="TONNEL", external_id="cheap-other", number=1, price_nano=6_000_000_000),
+            make_lot(marketplace="MRKT", external_id="subject", number=2, price_nano=9_000_000_000),
+            make_lot(marketplace="TONNEL", external_id="next-other", number=3, price_nano=10_000_000_000),
+        ]
+        source = make_source(lots)
+        text = make_service(source).deal("Xmas Stocking; маркет=MRKT")
+        assert "9 TON (MRKT)" in text
+        assert "#3 —" in text
+        assert "10 TON (TONNEL)" in text
+        assert source.search_calls[0].markets is None
+
     def test_per_page_is_max_allowed_by_live_api(self):
         source = make_source([make_lot(number=1)])
         make_service(source).deal("Xmas Stocking")
@@ -202,9 +234,39 @@ class TestSimilarity:
             make_lot(external_id="c", number=3, price_nano=7_200_000_000, model="Snow"),
         ]
         text = make_service(make_source(lots)).deal("Xmas Stocking")
-        assert "#3" in text
+        assert "#3 —" in text
         assert "7.2 TON" in text
-        assert "#2" not in text
+        assert "#2 —" not in text
+
+    def test_foreign_collection_is_removed_before_deduplication(self):
+        lots = [
+            make_lot(collection="Lol Pop", external_id="foreign", number=1, price_nano=1_000_000_000),
+            make_lot(external_id="a", number=2, price_nano=8_000_000_000),
+            make_lot(external_id="b", number=3, price_nano=10_000_000_000),
+        ]
+        text = make_service(make_source(lots)).deal("Xmas Stocking")
+        assert "8 TON (MRKT)" in text
+        assert "1 TON (MRKT)" not in text
+        assert "Lol Pop #1" not in text
+
+    def test_unknown_models_are_not_a_confirmed_pair(self):
+        lots = [
+            make_lot(external_id="a", number=1, price_nano=7_000_000_000, model=None),
+            make_lot(external_id="b", number=2, price_nano=8_000_000_000, model=None),
+        ]
+        text = make_service(make_source(lots)).deal("Xmas Stocking")
+        assert "модель основного лота неизвестна" in text
+        assert "Следующий похожий лот" not in text
+
+    def test_lot_number_match_does_not_confuse_two_and_twenty_one(self):
+        lots = [
+            make_lot(number=1, price_nano=7_000_000_000, model="Snow"),
+            make_lot(external_id="b", number=2, price_nano=7_100_000_000, model="Rain"),
+            make_lot(external_id="c", number=21, price_nano=7_200_000_000, model="Snow"),
+        ]
+        text = make_service(make_source(lots)).deal("Xmas Stocking")
+        assert "#21 —" in text
+        assert "#2 —" not in text
 
     def test_requested_backdrop_is_required(self):
         lots = [
@@ -213,8 +275,8 @@ class TestSimilarity:
             make_lot(external_id="c", number=3, price_nano=7_200_000_000, backdrop="Red"),
         ]
         text = make_service(make_source(lots)).deal("Xmas Stocking; фон=Red")
-        assert "#3" in text
-        assert "#2" not in text
+        assert "#3 —" in text
+        assert "#2 —" not in text
 
     def test_requested_symbol_is_required(self):
         lots = [
@@ -223,8 +285,8 @@ class TestSimilarity:
             make_lot(external_id="c", number=3, price_nano=7_200_000_000, symbol="Star"),
         ]
         text = make_service(make_source(lots)).deal("Xmas Stocking; символ=Star")
-        assert "#3" in text
-        assert "#2" not in text
+        assert "#3 —" in text
+        assert "#2 —" not in text
 
     def test_number_filter_leaves_single_gift(self):
         # Заданный номер — это один и тот же подарок на разных маркетах:
@@ -263,7 +325,7 @@ class TestBuyOrder:
         assert call["markets"] is None
         assert call["depth"] == 1
 
-    def test_model_order_shown_as_gift_order(self):
+    def test_model_order_with_unknown_other_attributes_is_not_gift_order(self):
         top = BuyOrderTop(price_nano=7_850_100_000, marketplace="MRKT", model="Snow")
         lots = [
             make_lot(number=1, price_nano=7_650_000_000, model="Snow"),
@@ -271,9 +333,83 @@ class TestBuyOrder:
         ]
         source = make_source(lots, buy_order_result=BuyOrderResult(levels=[], top=top))
         text = make_service(source).deal("Xmas Stocking; модель=Snow")
-        assert "на этот подарок" in text
+        assert "не подтверждено" in text
+        assert "на этот подарок" not in text
         assert "модель Snow" in text
         assert source.buy_order_calls[0]["model"] == "Snow"
+
+    def test_fully_specified_matching_order_is_gift_order(self):
+        top = BuyOrderTop(
+            price_nano=7_850_100_000,
+            marketplace="MRKT",
+            model="Snow",
+            backdrop="Red",
+            symbol="Star",
+        )
+        lots = [
+            make_lot(
+                number=1,
+                price_nano=7_650_000_000,
+                model="Snow",
+                backdrop="Red",
+                symbol="Star",
+            ),
+            make_lot(
+                external_id="b",
+                number=2,
+                price_nano=8_000_000_000,
+                model="Snow",
+                backdrop="Red",
+                symbol="Star",
+            ),
+        ]
+        source = make_source(lots, buy_order_result=BuyOrderResult(levels=[], top=top))
+        text = make_service(source).deal("Xmas Stocking")
+        assert "на этот подарок" in text
+
+    def test_order_with_partially_unknown_attributes_is_not_claimed_as_same_gift(self):
+        top = BuyOrderTop(
+            price_nano=7_850_100_000,
+            marketplace="MRKT",
+            model="Snow",
+            backdrop="Red",
+        )
+        lots = [
+            make_lot(number=1, price_nano=7_650_000_000, model="Snow", backdrop=None),
+            make_lot(external_id="b", number=2, price_nano=8_000_000_000, model="Snow"),
+        ]
+        source = make_source(lots, buy_order_result=BuyOrderResult(levels=[], top=top))
+        text = make_service(source).deal("Xmas Stocking")
+        assert "не подтверждено" in text
+        assert "на этот подарок" not in text
+
+    def test_order_without_known_lot_attribute_is_not_called_same_gift(self):
+        top = BuyOrderTop(
+            price_nano=7_850_100_000,
+            marketplace="MRKT",
+            model="Snow",
+        )
+        lots = [
+            make_lot(number=1, price_nano=7_650_000_000, model="Snow", backdrop="Red"),
+            make_lot(external_id="b", number=2, price_nano=8_000_000_000, model="Snow"),
+        ]
+        source = make_source(lots, buy_order_result=BuyOrderResult(levels=[], top=top))
+        text = make_service(source).deal("Xmas Stocking")
+        assert "заявка не ограничена фон" in text
+        assert "на этот подарок" not in text
+
+    def test_top_missing_but_levels_exist_is_reported_honestly(self):
+        from bot.sources.models import BuyOrderLevel
+        source = make_source(
+            [make_lot(number=1)],
+            buy_order_result=BuyOrderResult(
+                top=None,
+                levels=[BuyOrderLevel(price_nano=7_000_000_000)],
+            ),
+        )
+        text = make_service(source).deal("Xmas Stocking")
+        assert "top" in text
+        assert "лучшая заявку не определяем" in text or "точную лучшую заявку не определяем" in text
 
     def test_no_order(self):
         source = make_source([make_lot(number=1, price_nano=7_650_000_000)])
@@ -411,7 +547,7 @@ def paged_lots(*, count=20, base_price=7_000_000_000, start_number=1, collection
     return [
         make_lot(
             number=start_number + i,
-            price_nano=base_price + i * 100_000_000,
+            price_nano=base_price + (start_number - 1 + i) * 100_000_000,
             collection=collection,
             model=model,
             external_id=f"id-{start_number + i}",
@@ -454,10 +590,10 @@ class TestPagination:
         assert source.search_calls[0].page == 1
         assert source.search_calls[1].page == 2
         # Слитая выдача отсортирована по цене: самый дешёвый лот — #1.
-        assert "#1" in text
+        assert "#1 —" in text
         assert "7 TON" in text
-        # Следующий похожий — #2.
-        assert "#2" in text
+        # Следующий похожий — #2; проверяем маркер целого номера.
+        assert "#2 —" in text
 
     def test_stops_when_result_pages_reached(self):
         # API говорит, что страниц ровно 2 — на 3-ю не заходим.
@@ -470,7 +606,7 @@ class TestPagination:
         source = paged_source([20], pages_hint=None)
         text = make_service(source).deal("Xmas Stocking")
         assert len(source.search_calls) == 2
-        assert "#1" in text  # первая страница дошла до ответа
+        assert "#1 —" in text  # первая страница дошла до ответа
 
     def test_stops_at_page_cap_with_honest_note(self):
         # 5 страниц × 20 лотов = 100 лотов, все — один и тот же подарок
@@ -495,14 +631,15 @@ class TestPagination:
         assert "первые 100 лотов" in text
         assert "не выполнялась" in text
 
-    def test_no_cap_note_when_next_found_within_pages(self):
-        # 5 страниц разных лотов — следующий лот найден внутри 5-й страницы,
-        # поэтому пометки про лимит не будет (лимит не предел).
+    def test_cap_note_is_shown_even_when_next_found_on_last_page(self):
+        # Даже при найденной паре неполная выборка должна быть честно помечена.
         source = paged_source([20, 20, 20, 20, 20], pages_hint=10)
         text = make_service(source).deal("Xmas Stocking")
         assert len(source.search_calls) == 5
-        assert "первые 100 лотов" not in text
-        assert "#2" in text  # следующий похожий найден
+        assert "Среди проверенных" in text
+        assert "просмотрено 100 лотов" in text
+        assert "лимит страниц достигнут" in text
+        assert "#2 —" in text  # следующий похожий найден
 
     def test_search_calls_nonzero_marketplace_filter_absent(self):
         # Фильтр «маркет=...» всё равно не сужает поиск по страницам.

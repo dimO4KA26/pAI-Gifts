@@ -160,8 +160,7 @@ def _lot_title(lot: Lot) -> str:
 def _lot_attributes(lot: Lot) -> str:
     """Строка атрибутов лота (модель/фон/символ), что реально пришли от источника."""
     attrs: list[str] = []
-    if lot.model is not None:
-        attrs.append(f"модель: {lot.model.name}")
+    attrs.append(f"модель: {lot.model.name if lot.model is not None else 'неизвестна'}")
     if lot.backdrop is not None:
         attrs.append(f"фон: {lot.backdrop.name}")
     if lot.symbol is not None:
@@ -196,10 +195,16 @@ def format_deal_result(
     lines.append("")
 
     if next_lot is None:
-        lines.append(
-            "сравнить не с чем: это единственный подходящий лот — других "
-            "лотов с той же моделью не найдено."
-        )
+        if subject.model is None:
+            lines.append(
+                "сравнить не с чем: модель основного лота неизвестна, "
+                "поэтому пару с другой неизвестной моделью нельзя подтвердить."
+            )
+        else:
+            lines.append(
+                "сравнить не с чем: это единственный подходящий лот — других "
+                "лотов с той же моделью не найдено."
+            )
     else:
         lines.append(
             f"Следующий похожий лот: {_lot_title(next_lot)} — "

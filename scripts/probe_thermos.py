@@ -129,28 +129,20 @@ def field_text(item: Any, key: str) -> str | None:
 
 
 def parse_nanotons(value: Any) -> int | None:
-    """Цена из ответа (число или строка нанотонов) в целые нанотоны.
+    """Принять только целые неотрицательные нанотоны, без float/round.
 
-    Возвращает None, если значение не число.
+    Thermos должен отдавать цену строкой целых нанотонов. Дробные числа,
+    экспонента, bool и значения с плавающей точкой не округляются и не
+    превращаются в выдуманную цену.
     """
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(round(value))
+        return value if value >= 0 else None
     if isinstance(value, str):
-        text = value.strip().replace("_", "")
-        if not text:
-            return None
-        try:
+        text = value.strip()
+        if text.isascii() and text.isdigit():
             return int(text)
-        except ValueError:
-            pass
-        try:
-            return int(round(float(text)))
-        except ValueError:
-            return None
     return None
 
 

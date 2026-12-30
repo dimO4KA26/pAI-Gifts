@@ -24,9 +24,19 @@ rem Виртуальное окружение: создаём при перво�
 if not exist .venv (
   echo Создаю виртуальное окружение .venv ^(первый запуск^)...
   %PYTHON% -m venv .venv
+  if errorlevel 1 (
+    echo Не удалось создать виртуальное окружение .venv.
+    pause
+    exit /b 1
+  )
 )
 
 call .venv\Scripts\activate.bat
+if errorlevel 1 (
+  echo Не удалось активировать виртуальное окружение .venv.
+  pause
+  exit /b 1
+)
 python -m pip install --quiet -r requirements.txt
 if errorlevel 1 (
   echo Не удалось установить зависимости из requirements.txt.
@@ -40,7 +50,9 @@ if not exist .env (
 )
 
 python -m bot.main
+set "BOT_EXIT_CODE=%errorlevel%"
 
 echo.
-echo Бот остановлен.
+echo Бот остановлен (код выхода: %BOT_EXIT_CODE%).
 pause
+exit /b %BOT_EXIT_CODE%

@@ -48,6 +48,15 @@ from bot.services.deal_service import format_percent
 from bot.services.errors import SearchCommandError
 from bot.services.filter_parsing import parse_add_command
 from bot.services.formatting import with_deal_disclaimer
+from bot.services.lot_selection import (
+    attr_name as _attr_name_from_lot,
+    dedupe_lots as _dedupe_lots,
+    gift_key as _gift_key,
+    group_key as _group_key,
+    normalize_name as _normalize_name,
+    same_name as _same_name,
+    sample_note,
+)
 from bot.services.references import resolve_attribute, resolve_collection
 from bot.services.ton_units import format_ton
 from bot.sources.base import GiftSource, Ordering, SearchFilters
@@ -73,7 +82,7 @@ FILTER_MAX_PAGES = 5
 # ID фильтра в /delete и /check: только цифры без знака.
 _ID_PATTERN = re.compile(r"^\d+$")
 
-_ADD_EXAMPLE = "/add Xmas Stocking; модель=Snow; до=10; разница=15"
+_ADD_EXAMPLE = "/add Xmas Stocking; разница=15"
 
 
 @dataclass(frozen=True)
@@ -106,6 +115,10 @@ class CheckResult(str):
 
     deals: tuple[FilterDeal, ...]
     deal_lines: tuple[str, ...]
+    claimed_keys: tuple[tuple[str, str, int], ...]
+    claim_owner: Optional[object]
+    storage: Optional[FilterStorage]
+    _claims_released: bool
 
     def __new__(
         cls,
@@ -113,13 +126,28 @@ class CheckResult(str):
         *,
         deals: Iterable[FilterDeal] = (),
         deal_lines: Iterable[str] = (),
+        claimed_keys: Iterable[tuple[str, str, int]] = (),
+        claim_owner: Optional[object] = None,
+        storage: Optional[FilterStorage] = None,
     ) -> "CheckResult":
         instance = super().__new__(cls, text)
         instance.deals = tuple(deals)
         instance.deal_lines = tuple(deal_lines)
+        instance.claimed_keys = tuple(claimed_keys)
+        instance.claim_owner = claim_owner
+        instance.storage = storage
+        instance._claims_released = False
         if len(instance.deals) != len(instance.deal_lines):
             raise ValueError("для каждой сделки /check нужна своя строка")
         return instance
+
+    def release_claims(self) -> None:
+        """Освободить временные владения после попытки доставки ответа."""
+        if self._claims_released:
+            return
+        self._claims_released = True
+        if self.storage is not None and self.claim_owner is not None:
+            self.storage.release_deals(self.claimed_keys, owner=self.claim_owner)
 
     @property
     def text(self) -> str:
@@ -166,53 +194,19 @@ def _diff_percent_decimal(subject_price_nano: int, next_price_nano: int) -> Deci
     )
 
 
-def _gift_key(lot: Lot) -> Optional[tuple[str, int]]:
-    """Ключ подарка для дедупликации: коллекция + номер (если номер есть)."""
-    if lot.number is None:
-        return None
-    return (lot.collection.casefold(), lot.number)
-
-
-def _dedupe_lots(lots: list[Lot]) -> list[Lot]:
-    """Убрать дубли одного подарка на разных маркетах.
-
-    Лоты приходят отсортированными по цене по возрастанию, поэтому в дубле
-    остаётся самая дешёвая копия. Лот без номера уникален — не дедуплицируем.
-    (Та же логика, что в deal_service: подарок не сравнивается сам с собой.)
-    """
-    seen: set[tuple[str, int]] = set()
-    result: list[Lot] = []
-    for lot in lots:
-        key = _gift_key(lot)
-        if key is None:
-            result.append(lot)
-            continue
-        if key in seen:
-            continue
-        seen.add(key)
-        result.append(lot)
-    return result
-
-
-def _same_name(left: Optional[str], right: Optional[str]) -> bool:
-    """Одинаковые ли названия (без учёта регистра). None == None."""
-    if left is None or right is None:
-        return left is None and right is None
-    return left.casefold() == right.casefold()
-
-
 def _attr_name(lot: Lot, which: str) -> Optional[str]:
-    attr = getattr(lot, which)
-    return attr.name if attr is not None else None
+    return _attr_name_from_lot(getattr(lot, which))
 
 
 def _matches_filter(lot: Lot, saved: SavedFilter) -> bool:
-    """Подходит ли лот под заданные в фильтре модель и фон (локальная проверка).
+    """Локальная проверка коллекции и атрибутов до дедупликации/группировки.
 
     Модель и фон в фильтре уходят и в запрос к источнику, но проверяются
     ещё и здесь: источник/кэш может прислать лишнее, а отбор должен быть
     точным. Цена НЕ проверяется здесь — max_price применяется после сравнения.
     """
+    if _normalize_name(lot.collection) != _normalize_name(saved.collection):
+        return False
     if saved.model is not None and not _same_name(_attr_name(lot, "model"), saved.model):
         return False
     if saved.backdrop is not None and not _same_name(
@@ -220,17 +214,6 @@ def _matches_filter(lot: Lot, saved: SavedFilter) -> bool:
     ):
         return False
     return True
-
-
-def _group_key(lot: Lot, *, group_by_backdrop: bool) -> tuple[Optional[str], Optional[str]]:
-    """Ключ группы сравнения: модель (+ фон, если фон задан в фильтре)."""
-    model_key = _attr_name(lot, "model")
-    model_key = model_key.casefold() if model_key is not None else None
-    backdrop_key: Optional[str] = None
-    if group_by_backdrop:
-        backdrop_name = _attr_name(lot, "backdrop")
-        backdrop_key = backdrop_name.casefold() if backdrop_name is not None else None
-    return (model_key, backdrop_key)
 
 
 def _describe_filter(saved: SavedFilter) -> str:
@@ -416,37 +399,75 @@ class FilterService:
         цены лота либо лот ещё не замечался.
         Ошибки источника (SourceError) передаются вызывающему.
         """
-        deduped = self._load_lots(saved_filter)
-        group_by_backdrop = saved_filter.backdrop is not None
+        deals, _sample = self.find_new_deals_with_sample(saved_filter)
+        return deals
 
-        groups: dict[tuple[Optional[str], Optional[str]], list[Lot]] = {}
-        for lot in deduped:
-            if not _matches_filter(lot, saved_filter):
-                continue
+    def find_new_deals_with_sample(
+        self, saved_filter: SavedFilter
+    ) -> tuple[list[FilterDeal], str]:
+        """Найти сделки и честно описать ограниченную постраничную выборку."""
+        loaded = self._load_lot_sample(saved_filter)
+        matched = self._matched_lots(saved_filter, loaded.items)
+        deals = self._deals_from_matched(saved_filter, matched)
+        note = sample_note(
+            viewed=len(loaded.items),
+            unique=len(matched),
+            page_cap_hit=loaded.page_cap_hit,
+            max_pages=FILTER_MAX_PAGES,
+            per_page=FILTER_SEARCH_PER_PAGE,
+        )
+        return deals, note
+
+    @staticmethod
+    def _matched_lots(saved_filter: SavedFilter, lots: Iterable[Lot]) -> list[Lot]:
+        """Сначала отфильтровать локально, затем дедуплицировать."""
+        return _dedupe_lots(
+            [lot for lot in lots if _matches_filter(lot, saved_filter)]
+        )
+
+    def _deals_from_matched(
+        self, saved_filter: SavedFilter, matched: list[Lot]
+    ) -> list[FilterDeal]:
+        """Локально отфильтровать, дедуплицировать и сгруппировать лоты.
+
+        Защита нужна и для прямых внутренних вызовов: чужая коллекция или
+        неизвестная модель не должны попасть в пару даже без предварительной
+        обработки вызывающим кодом.
+        """
+        matched = _dedupe_lots(
+            [lot for lot in matched if _matches_filter(lot, saved_filter)]
+        )
+        group_by_backdrop = saved_filter.backdrop is not None
+        groups: dict[tuple[object, ...], list[Lot]] = {}
+        for lot in matched:
             key = _group_key(lot, group_by_backdrop=group_by_backdrop)
+            # Две неизвестные модели не образуют подтверждённую пару.
+            if len(key) < 2 or key[1] is None:
+                continue
             groups.setdefault(key, []).append(lot)
 
         deals: list[FilterDeal] = []
         for group_lots in groups.values():
             if len(group_lots) < 2:
                 continue
-            # Группа уже по возрастанию цены: первый — самый дешёвый,
-            # второй — следующий уникальный похожий.
             subject, next_lot = group_lots[0], group_lots[1]
+            if next_lot.price_nano <= subject.price_nano:
+                continue
             difference = _diff_percent_decimal(
                 subject.price_nano, next_lot.price_nano
             )
             if difference < saved_filter.min_diff_percent:
                 continue
-            # max_price — ПОСЛЕ сравнения: сам дешёвый лот должен попасть
-            # в границу, а следующий похожий может быть дороже.
             if (
                 saved_filter.max_price_nano is not None
                 and subject.price_nano > saved_filter.max_price_nano
             ):
                 continue
-            # Только проверка новизны (без записи): запись — в commit_deals.
             if not self._storage.is_new_lot(
+                subject.marketplace, subject.external_id, subject.price_nano
+            ):
+                continue
+            if self._storage.is_deal_claimed(
                 subject.marketplace, subject.external_id, subject.price_nano
             ):
                 continue
@@ -475,44 +496,48 @@ class FilterService:
                 price_nano=deal.subject.price_nano,
             )
 
+    def _load_lot_sample(self, saved_filter: SavedFilter):
+        """Загрузить сырые лоты и метаданные неполной выборки."""
+        filters = SearchFilters(
+            collection=saved_filter.collection,
+            model=saved_filter.model,
+            backdrop=saved_filter.backdrop,
+            ordering=Ordering.PRICE_ASC,
+            page=1,
+            per_page=FILTER_SEARCH_PER_PAGE,
+        )
+        from bot.services.lot_selection import load_lots
+
+        return load_lots(
+            self._source,
+            filters,
+            max_pages=FILTER_MAX_PAGES,
+            per_page=FILTER_SEARCH_PER_PAGE,
+        )
+
     def _load_lots(self, saved_filter: SavedFilter) -> list[Lot]:
         """Загрузить лоты фильтра страницами по 20 (не больше FILTER_MAX_PAGES).
 
         Без фильтра цены и по всем маркетам — иначе граница «до» могла бы
         скрыть следующий похожий лот. Остановка: пустая страница или
         достигнута последняя страница выдачи (result.pages).
-        Страницы сливаются, пересортировываются по price_nano и
-        дедуплицируются по подарку (collection + number).
         """
-        all_lots: list[Lot] = []
-        for page in range(1, FILTER_MAX_PAGES + 1):
-            filters = SearchFilters(
-                collection=saved_filter.collection,
-                model=saved_filter.model,
-                backdrop=saved_filter.backdrop,
-                ordering=Ordering.PRICE_ASC,
-                page=page,
-                per_page=FILTER_SEARCH_PER_PAGE,
-            )
-            result = self._source.search_lots(filters)
-            all_lots.extend(result.items)
-            if not result.items:
-                break
-            if result.pages is not None and page >= result.pages:
-                break
-        lots = sorted(all_lots, key=lambda lot: lot.price_nano)
-        return _dedupe_lots(lots)
+        return self._load_lot_sample(saved_filter).items
 
     # -- /check (ручная проверка, без расписания) --------------------------------
 
     def check_filters(self, args: str) -> CheckResult:
-        """Ручная проверка фильтров: /check (все) или /check ID (один).
-
-        Показывает только НОВЫЕ выгодные лоты. Кандидаты не отмечаются
-        замеченными здесь: маршрутизатор получит ``CheckResult`` с их полными
-        строками, а фиксация произойдёт после доставки ответа в Telegram.
-        """
+        """Ручная проверка фильтров без резервирования доставки."""
         return self._check_filters(args)
+
+    def check_filters_for_delivery(self, args: str) -> CheckResult:
+        """Подготовить /check к реальной отправке в Telegram.
+
+        Кандидаты получают временные владения до возврата ответа. Автоцикл
+        видит их и не отправит тот же лот параллельно; callback завершения
+        снимет владения даже при ошибке Telegram.
+        """
+        return self._check_filters(args, reserve=True)
 
     @staticmethod
     def _deal_line(deal: FilterDeal) -> str:
@@ -532,13 +557,39 @@ class FilterService:
         *,
         deals: Iterable[FilterDeal] = (),
         deal_lines: Iterable[str] = (),
+        claimed_keys: Iterable[tuple[str, str, int]] = (),
+        claim_owner: Optional[object] = None,
+        storage: Optional[FilterStorage] = None,
     ) -> CheckResult:
         """Сформировать результат с обязательной оговоркой /deal."""
         return CheckResult(
-            with_deal_disclaimer(text), deals=deals, deal_lines=deal_lines
+            with_deal_disclaimer(text),
+            deals=deals,
+            deal_lines=deal_lines,
+            claimed_keys=claimed_keys,
+            claim_owner=claim_owner,
+            storage=storage,
         )
 
-    def _check_filters(self, args: str) -> CheckResult:
+    def _reserve_deals(
+        self, deals: Iterable[FilterDeal], owner: object
+    ) -> tuple[list[FilterDeal], list[tuple[str, str, int]], int]:
+        accepted: list[FilterDeal] = []
+        keys: list[tuple[str, str, int]] = []
+        skipped = 0
+        for deal in deals:
+            subject = deal.subject
+            key = (subject.marketplace, subject.external_id, subject.price_nano)
+            if not self._storage.claim_deal(*key, owner=owner):
+                skipped += 1
+                continue
+            accepted.append(deal)
+            keys.append(key)
+        return accepted, keys, skipped
+
+    def _check_filters(self, args: str, *, reserve: bool = False) -> CheckResult:
+        claim_owner = object() if reserve else None
+        claimed_keys: list[tuple[str, str, int]] = []
         try:
             cleaned = (args or "").strip()
             if cleaned:
@@ -567,26 +618,52 @@ class FilterService:
             sections: list[str] = []
             candidates: list[FilterDeal] = []
             candidate_lines: list[str] = []
+            candidate_keys: set[tuple[str, str, int]] = set()
             total_new = 0
+            failed_filters = 0
+            skipped_claimed = 0
             for saved in targets:
                 header = f"Фильтр ID={saved.id} ({_describe_filter(saved)}):"
                 try:
-                    deals = self.find_new_deals(saved)
+                    deals, sample = self.find_new_deals_with_sample(saved)
                 except SourceError as error:
                     # Ошибка одного фильтра не должна выбрасывать из ответа
                     # уже найденные лоты предыдущих: иначе они потеряются.
+                    failed_filters += 1
                     sections.append(
                         f"{header} не удалось проверить: {source_error_text(error)}"
                     )
                     continue
                 except PriceTooLargeError as error:
+                    failed_filters += 1
                     sections.append(f"{header} {error}")
                     continue
+                # Один лот может подойти нескольким фильтрам. В одном ответе
+                # он показывается только один раз, независимо от резервирования.
+                unique_deals: list[FilterDeal] = []
+                for deal in deals:
+                    subject = deal.subject
+                    key = (
+                        subject.marketplace,
+                        subject.external_id,
+                        subject.price_nano,
+                    )
+                    if key in candidate_keys:
+                        continue
+                    candidate_keys.add(key)
+                    unique_deals.append(deal)
+                deals = unique_deals
+                if reserve:
+                    deals, keys, skipped = self._reserve_deals(deals, claim_owner)
+                    claimed_keys.extend(keys)
+                    skipped_claimed += skipped
                 total_new += len(deals)
                 if not deals:
-                    sections.append(f"{header} новых выгодных лотов нет.")
+                    sections.append(f"{header} новых выгодных лотов нет.\n{sample}")
                     continue
-                lines = [f"{header} найдено новых: {len(deals)}."]
+                # Metadata стоит до списка: при обрезке Telegram warning о
+                # неполной выборке не будет потерян за длинными строками лотов.
+                lines = [f"{header} найдено новых: {len(deals)}.", sample]
                 for deal in deals:
                     line = self._deal_line(deal)
                     lines.append(line)
@@ -594,13 +671,34 @@ class FilterService:
                     candidate_lines.append(line)
                 sections.append("\n".join(lines))
         except SourceError as error:
+            if claim_owner is not None:
+                self._storage.release_deals(claimed_keys, owner=claim_owner)
             return self._check_result(source_error_text(error))
         except Exception:
+            if claim_owner is not None:
+                self._storage.release_deals(claimed_keys, owner=claim_owner)
             logger.exception("внутренняя ошибка при обработке /check")
             return self._check_result(INTERNAL_ERROR_TEXT)
 
-        if total_new == 0:
+        if skipped_claimed:
+            sections.append(
+                f"⚠️ {skipped_claimed} лотов уже обрабатываются другой проверкой; "
+                "они не показаны повторно."
+            )
+        if failed_filters == len(targets):
+            headline = (
+                "⚠️ Не удалось проверить ни один фильтр: "
+                "новых лотов не определяем."
+            )
+        elif total_new == 0 and skipped_claimed and not failed_filters:
+            headline = (
+                "🔎 Проверка фильтров: подходящие лоты уже обрабатываются "
+                "другой проверкой."
+            )
+        elif total_new == 0:
             headline = "🔎 Проверка фильтров: новых выгодных лотов не найдено."
+            if failed_filters:
+                headline += f" Не удалось проверить фильтров: {failed_filters}."
         else:
             headline = (
                 f"🔎 Проверка фильтров: найдено новых выгодных лотов: {total_new}."
@@ -609,4 +707,7 @@ class FilterService:
             "\n".join([headline, *sections]),
             deals=candidates,
             deal_lines=candidate_lines,
+            claimed_keys=claimed_keys if reserve else (),
+            claim_owner=claim_owner if reserve else None,
+            storage=self._storage if reserve else None,
         )

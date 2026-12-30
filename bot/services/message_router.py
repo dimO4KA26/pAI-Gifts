@@ -22,6 +22,8 @@ from bot.services.notification_service import NotificationService
 from bot.services.texts import (
     DENIAL_TEXT,
     FILTERS_UNAVAILABLE_TEXT,
+    NOTIFICATIONS_UNAVAILABLE_TEXT,
+    NOTIFICATIONS_STATUS_UNAVAILABLE_TEXT,
     HELP_TEXT,
     SETUP_HINT_TEXT,
     SETUP_START_TEXT,
@@ -69,7 +71,13 @@ class MessageRouter:
 
         Кнопки под ответом — в ``handle_message_reply``.
         """
-        return self.handle_message_reply(text, user_id).text
+        reply = self.handle_message_reply(text, user_id)
+        # Текст-only API не доставляет сообщение в Telegram, поэтому любые
+        # временные владения /check необходимо сразу освободить.
+        finish = getattr(reply, "finish", None)
+        if callable(finish):
+            finish()
+        return reply.text
 
     def handle_message_reply(self, text: Optional[str], user_id: int) -> Reply:
         """Готовый ответ на сообщение: текст + кнопки (задача 6).
@@ -102,7 +110,12 @@ class MessageRouter:
             return Reply(text=truncate_for_telegram(self._gift.models(args)))
         if command in ("pause", "resume", "status", "test"):
             if self._notifications is None:
-                return Reply(text=truncate_for_telegram(FILTERS_UNAVAILABLE_TEXT))
+                unavailable = (
+                    NOTIFICATIONS_STATUS_UNAVAILABLE_TEXT
+                    if command == "status"
+                    else NOTIFICATIONS_UNAVAILABLE_TEXT
+                )
+                return Reply(text=truncate_for_telegram(unavailable))
             if command == "pause":
                 return Reply(text=truncate_for_telegram(self._notifications.pause()))
             if command == "resume":
@@ -121,7 +134,10 @@ class MessageRouter:
             elif command == "delete":
                 text = self._filters.delete_filter(args)
             else:  # check
-                result = self._filters.check_filters(args)
+                check_for_delivery = getattr(
+                    self._filters, "check_filters_for_delivery", self._filters.check_filters
+                )
+                result = check_for_delivery(args)
                 raw_text = result.text if hasattr(result, "text") else str(result)
                 text = truncate_for_telegram(raw_text)
                 # Фиксируем только полные строки, которые действительно
@@ -135,7 +151,16 @@ class MessageRouter:
                 on_delivered = None
                 if getattr(result, "deals", ()):
                     on_delivered = lambda: self._filters.commit_deals(included)
-                return Reply(text=text, on_delivered=on_delivered)
+                on_finished = (
+                    result.release_claims
+                    if hasattr(result, "release_claims")
+                    else None
+                )
+                return Reply(
+                    text=text,
+                    on_delivered=on_delivered,
+                    on_finished=on_finished,
+                )
             return Reply(text=truncate_for_telegram(text))
         return Reply(text=UNKNOWN_COMMAND_TEXT)
 
@@ -157,9 +182,14 @@ class MessageRouter:
             "… (ответ обрезан под лимит Telegram)" in original_text
         )
         if was_truncated:
-            return Reply(text=text, on_delivered=service_reply.on_delivered)
+            return Reply(
+                text=text,
+                on_delivered=service_reply.on_delivered,
+                on_finished=getattr(service_reply, "on_finished", None),
+            )
         return Reply(
             text=text,
             buttons=service_reply.buttons,
             on_delivered=service_reply.on_delivered,
+            on_finished=getattr(service_reply, "on_finished", None),
         )

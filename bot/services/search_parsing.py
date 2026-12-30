@@ -3,7 +3,7 @@
 Формат (пример из задачи 4):
 
     /search Xmas Stocking; модель=НАЗВАНИЕ; фон=НАЗВАНИЕ; символ=НАЗВАНИЕ;
-    номер=123; до=10; маркет=MRKT
+    номер=...; до=10; маркет=MRKT
 
 Первое слово после /search — коллекция, она обязательна. Всё остальное
 необязательно: пары «ключ=значение» через точку с запятой, в любом порядке,
@@ -95,8 +95,7 @@ def parse_search_command(args: Optional[str]) -> ParsedSearchCommand:
     collection = parts[0] if parts else ""
     if not collection:
         raise SearchCommandError(
-            "не указана коллекция. Пример: /search Xmas Stocking "
-            "или /search Xmas Stocking; модель=Snow; до=10"
+            "не указана коллекция. Пример: /search Xmas Stocking"
         )
 
     model: Optional[str] = None
@@ -115,7 +114,7 @@ def parse_search_command(args: Optional[str]) -> ParsedSearchCommand:
             raise SearchCommandError(
                 f"не понял часть «{part}»: каждая часть после коллекции должна быть "
                 f"вида ключ=значение. Ключи: {_ALLOWED_KEYS_TEXT}. "
-                "Пример: /search Xmas Stocking; модель=Snow; до=10"
+                "Пример: /search Xmas Stocking"
             )
         key_raw, value_raw = part.split("=", 1)
         key = key_raw.strip().casefold()
@@ -124,12 +123,12 @@ def parse_search_command(args: Optional[str]) -> ParsedSearchCommand:
         if canonical is None:
             raise SearchCommandError(
                 f"неизвестный ключ «{key_raw.strip()}». Разрешены: {_ALLOWED_KEYS_TEXT}. "
-                "Пример: /search Xmas Stocking; модель=Snow; до=10"
+                "Пример: /search Xmas Stocking"
             )
         if not value:
             raise SearchCommandError(
                 f"у ключа «{key_raw.strip()}» пустое значение. "
-                "Пример: /search Xmas Stocking; модель=Snow"
+                "Пример: /search Xmas Stocking"
             )
         if canonical in ("model", "backdrop", "symbol"):
             if canonical == "model":
@@ -142,7 +141,7 @@ def parse_search_command(args: Optional[str]) -> ParsedSearchCommand:
             if not _NUMBER_PATTERN.fullmatch(value):
                 raise SearchCommandError(
                     f"«номер» должен быть целым числом без минуса, получено «{value}». "
-                    "Пример: номер=123"
+                    "Укажите целый номер подарка без минуса"
                 )
             number = int(value)
         elif canonical == "max":
@@ -155,7 +154,7 @@ def parse_search_command(args: Optional[str]) -> ParsedSearchCommand:
     if price_min_nano is not None and price_max_nano is None:
         raise SearchCommandError(
             "задан «от=», но не задан «до=»: Thermos требует обе границы цены сразу. "
-            "Пример: /search Xmas Stocking; от=1; до=10"
+            "Пример: /search Xmas Stocking"
         )
     if price_max_nano is not None and price_min_nano is None:
         # «до» без «от»: нижняя граница 0 — по условию задачи.

@@ -248,6 +248,99 @@ class TestRealRunBot:
         assert closed == [1]
         assert telegram_stubs["bots"][0].session.closed is True
 
+    def test_shutdown_cancels_active_notification_send_before_session_close(
+        self, telegram_stubs, monkeypatch
+    ) -> None:
+        import time
+
+        send_started = threading.Event()
+
+        async def blocked_send(self, chat_id, text, **kwargs):
+            send_started.set()
+            await asyncio.Event().wait()
+            return True
+
+        monkeypatch.setattr(FakeBot, "send_message", blocked_send, raising=False)
+
+        class BlockingNotifications(FakeNotifications):
+            def run_cycle(self) -> int:
+                self.cycles += 1
+                self.cycle_started.set()
+                if self.attached_sender is not None:
+                    self.attached_sender.send("уведомление", ())
+                return 0
+
+        notifications = BlockingNotifications()
+        telegram_stubs["notifications"] = notifications
+        before = time.monotonic()
+        code = run_bot(
+            token=FAKE_TOKEN,
+            service=StubRouterService(),
+            notifications=notifications,
+        )
+        assert code == 0
+        assert send_started.is_set()
+        assert time.monotonic() - before < 2
+        assert telegram_stubs["bots"][0].session.closed is True
+
+    def test_close_service_releases_blocking_cycle_before_wait(self, telegram_stubs) -> None:
+        release_cycle = threading.Event()
+
+        class BlockingCycle(FakeNotifications):
+            def run_cycle(self) -> int:
+                self.cycles += 1
+                self.cycle_started.set()
+                release_cycle.wait(2)
+                return 0
+
+        notifications = BlockingCycle()
+        telegram_stubs["notifications"] = notifications
+        closed: list[int] = []
+
+        def close_and_release() -> None:
+            closed.append(1)
+            release_cycle.set()
+
+        code = run_bot(
+            token=FAKE_TOKEN,
+            service=StubRouterService(),
+            close_service=close_and_release,
+            notifications=notifications,
+        )
+        assert code == 0
+        assert closed == [1]
+        assert release_cycle.is_set()
+        assert telegram_stubs["bots"][0].session.closed is True
+
+    def test_shutdown_does_not_wait_for_uninterruptible_cycle(
+        self, telegram_stubs, monkeypatch
+    ) -> None:
+        import time
+
+        release_cycle = threading.Event()
+
+        class BlockingCycle(FakeNotifications):
+            def run_cycle(self) -> int:
+                self.cycles += 1
+                self.cycle_started.set()
+                release_cycle.wait(5)
+                return 0
+
+        notifications = BlockingCycle()
+        telegram_stubs["notifications"] = notifications
+        monkeypatch.setattr("bot.telegram.app.NOTIFICATION_SHUTDOWN_TIMEOUT_SECONDS", 0.05)
+        before = time.monotonic()
+        try:
+            code = run_bot(
+                token=FAKE_TOKEN,
+                service=StubRouterService(),
+                notifications=notifications,
+            )
+            assert code == 0
+            assert time.monotonic() - before < 1
+        finally:
+            release_cycle.set()
+
     def test_close_service_called_when_bot_fails(self, monkeypatch) -> None:
         def broken_bot(token):
             raise RuntimeError("плохой токен")

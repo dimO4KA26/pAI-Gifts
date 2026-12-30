@@ -320,6 +320,35 @@ class TestSelectionPaging:
         assert all(call.per_page <= 20 for call in source.search_calls)
         assert len(deals) == 1
 
+    def test_check_marks_limited_sample_even_when_pair_is_found(self, storage: FilterStorage) -> None:
+        pages = [
+            [make_lot(external_id=f"p{index}", number=index + 1, price_nano=(7 + index) * TON)]
+            for index in range(5)
+        ]
+        source = PagedSource(pages=pages, pages_total=99)
+        service = make_service(source, storage)
+        saved_filter(storage)
+        text = service.check_filters("").text
+        assert "Среди проверенных" in text
+        assert "просмотрено 5 лотов" in text
+        assert "уникальных — 5" in text
+        assert "лимит страниц достигнут" in text
+        assert "найдено новых: 1" in text
+
+    def test_check_marks_limited_sample_when_no_pair_exists(self, storage: FilterStorage) -> None:
+        pages = [
+            [make_lot(external_id=f"duplicate-{index}", number=1, price_nano=(8 + index) * TON)]
+            for index in range(5)
+        ]
+        service = make_service(PagedSource(pages=pages, pages_total=99), storage)
+        saved_filter(storage)
+        text = service.check_filters("")
+        assert "новых выгодных лотов не найдено" in text
+        assert "Среди проверенных" in text
+        assert "просмотрено 5 лотов" in text
+        assert "уникальных — 1" in text
+        assert "лимит страниц достигнут" in text
+
     def test_no_price_filter_and_all_markets_in_request(self, storage: FilterStorage) -> None:
         source = PagedSource(
             pages=[[make_lot(external_id="a", number=1, price_nano=8 * TON),
@@ -405,6 +434,25 @@ class TestSelectionGrouping:
         assert deals[0].subject.external_id == "a"
         assert deals[0].next_lot.external_id == "c"
         assert deals[0].next_lot.price_nano == 12 * TON
+
+    def test_unknown_models_do_not_form_automatic_pair(self, storage: FilterStorage) -> None:
+        lots = [
+            make_lot(external_id="unknown-a", number=1, model=None, price_nano=8 * TON),
+            make_lot(external_id="unknown-b", number=2, model=None, price_nano=10 * TON),
+        ]
+        source = PagedSource(pages=[lots], pages_total=1)
+        service = make_service(source, storage)
+        assert service.find_new_deals(saved_filter(storage)) == []
+
+    def test_foreign_collection_cannot_join_automatic_group(self, storage: FilterStorage) -> None:
+        lots = [
+            make_lot(collection="Lol Pop", external_id="foreign-a", number=1, price_nano=5 * TON),
+            make_lot(collection="Lol Pop", external_id="foreign-b", number=2, price_nano=6 * TON),
+            make_lot(external_id="target", number=3, price_nano=8 * TON),
+        ]
+        source = PagedSource(pages=[lots], pages_total=1)
+        service = make_service(source, storage)
+        assert service.find_new_deals(saved_filter(storage)) == []
 
     def test_single_lot_in_group_no_deal(self, storage: FilterStorage) -> None:
         source = PagedSource(
@@ -583,6 +631,19 @@ class TestCheckCommand:
         assert "ID=999" in missing
         assert "нет" in missing
 
+    def test_check_deduplicates_same_lot_across_filters(self, storage: FilterStorage) -> None:
+        lots = [
+            make_lot(external_id="a", number=1, price_nano=8 * TON),
+            make_lot(external_id="b", number=2, price_nano=10 * TON),
+        ]
+        source = PagedSource(pages=[lots], pages_total=1)
+        service = make_service(source, storage)
+        assert "сохранён" in service.add_filter("Xmas Stocking")
+        assert "сохранён" in service.add_filter("Xmas Stocking")
+        result = service.check_filters("")
+        assert len(result.deals) == 1
+        assert result.text.count("• Xmas Stocking #1") == 1
+
     def test_check_no_filters(self, storage: FilterStorage) -> None:
         service = make_service(plain_source(), storage)
         text = service.check_filters("")
@@ -646,6 +707,17 @@ class TestCheckSourceErrorIsolation:
     каждого фильтра внутри цикла — иначе уже найденные и отмеченные в базе
     лоты первого фильтра терялись из ответа при ошибке на втором.
     """
+
+    def test_total_failure_is_not_reported_as_no_new_lots(
+        self, storage: FilterStorage
+    ) -> None:
+        source = plain_source()
+        source.search_error = SourceNetworkError("вся сеть недоступна")
+        service = make_service(source, storage)
+        saved_filter(storage)
+        text = service.check_filters("")
+        assert "Не удалось проверить ни один фильтр" in text
+        assert "новых выгодных лотов не найдено" not in text
 
     def make_service_two_filters(self, storage: FilterStorage) -> FilterService:
         lots = [
@@ -749,6 +821,9 @@ class TestCheckDelivery:
         assert len(reply.text) <= 4096
         assert reply.on_delivered is not None
         assert storage.count_seen_lots() == 0
+        # Это отдельный preview reply, а не доставка: закрыть его владения,
+        # чтобы следующий настоящий /check мог снова отобрать те же лоты.
+        reply.finish()
 
         # Настоящий handlers.py вызывает delivery callback после answer().
         message = StubMessage("/check", user_id=424242)

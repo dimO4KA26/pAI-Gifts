@@ -16,6 +16,7 @@ clock/sleep инжектируются для быстрых тестов (по 
 from __future__ import annotations
 
 import json
+import logging
 import math
 import time
 import threading
@@ -62,6 +63,8 @@ DEFAULT_ATTRIBUTES_TTL_SECONDS = 300.0
 RETRY_AFTER_MAX_SECONDS = 300.0
 USER_AGENT = "pai-gifts/0.1 (+https://github.com/dimO4KA26/pAI-Gifts)"
 
+logger = logging.getLogger(__name__)
+
 
 class ThermosSource(GiftSource):
     """Источник данных Thermos."""
@@ -80,6 +83,7 @@ class ThermosSource(GiftSource):
         client: Optional[httpx.Client] = None,
         clock: Optional[Callable[[], float]] = None,
         sleep: Optional[Callable[[float], None]] = None,
+        stop_event: Optional[threading.Event] = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         # X-Auth-Key берётся ТОЛЬКО из переданных настроек. Не хардкодим, не требуем.
@@ -91,7 +95,13 @@ class ThermosSource(GiftSource):
         self._clock = clock if clock is not None else time.monotonic
         self._request_lock = threading.Lock()
         self._cache_lock = threading.Lock()
-        self._sleep = sleep if sleep is not None else time.sleep
+        # Отдельный lock не даёт close() закрыть client во время активного
+        # HTTP-вызова. Длинные паузы по умолчанию ждут через Event.wait().
+        self._client_lock = threading.Lock()
+        self._close_lock = threading.Lock()
+        self._interrupted = False
+        self._sleep = sleep
+        self._stop_event = stop_event if stop_event is not None else threading.Event()
 
         if client is not None:
             self._client = client
@@ -117,9 +127,40 @@ class ThermosSource(GiftSource):
 
     # -- управление жизненным циклом ------------------------------------------------
 
-    def close(self) -> None:
-        if self._owns_client:
+    def set_stop_event(self, event: threading.Event) -> None:
+        """Подключить общий признак остановки бота к паузам источника."""
+        self._stop_event = event
+
+    def _close_client(self) -> None:
+        with self._close_lock:
             self._client.close()
+
+    def interrupt(self) -> None:
+        """Прервать shutdown-ожидания, не ожидая активный HTTP-вызов.
+
+        Обычный ``close()`` ждёт активный request. При остановке бота нужно
+        наоборот закрыть owned client немедленно: stop-event прерывает паузы,
+        а закрытие transport помогает завершить активный network wait.
+        Внешний client, переданный вызывающему, не закрываем.
+        """
+        self._interrupted = True
+        self._stop_event.set()
+        if self._owns_client:
+            try:
+                self._close_client()
+            except Exception:  # noqa: BLE001 — interrupt не должен ронять shutdown
+                self._interrupted = False
+                logger.exception("не удалось закрыть HTTP client при остановке")
+
+    def close(self) -> None:
+        self._stop_event.set()
+        if self._owns_client:
+            if self._interrupted:
+                # interrupt уже закрыл client; не ждём повторно активный request.
+                return
+            # Ждём активного HTTP-вызова, а не закрываем client посреди него.
+            with self._client_lock:
+                self._close_client()
 
     def __enter__(self) -> "ThermosSource":
         return self
@@ -138,25 +179,46 @@ class ThermosSource(GiftSource):
             headers["X-Auth-Key"] = self._auth_key
         return headers
 
-    def _wait_before_request(self, retry_after: Optional[float], attempt: int) -> None:
-        """Выдержать паузу между запросами (и растущую при повторе/Retry-After)."""
+    def _wait_before_request(
+        self,
+        retry_after: Optional[float],
+        attempt: int,
+        retry_after_received_at: Optional[float] = None,
+    ) -> None:
+        """Выдержать паузу, измеряя Retry-After от получения ответа 429."""
         with self._request_lock:
+            if self._stop_event.is_set():
+                raise SourceNetworkError("запрос прерван остановкой бота")
             now = self._clock()
-            if self._last_request_at is None:
-                self._last_request_at = now
-                return
-
-            wait = self._min_pause_seconds
-            if retry_after is not None:
-                wait = max(wait, retry_after)
+            regular_wait = self._min_pause_seconds
             if attempt > 0:
-                # Растущая пауза: base * 2^(attempt-1).
-                wait = max(wait, self._backoff_base_seconds * (2 ** (attempt - 1)))
+                regular_wait = max(
+                    regular_wait,
+                    self._backoff_base_seconds * (2 ** (attempt - 1)),
+                )
+            remaining = 0.0
+            if self._last_request_at is not None:
+                remaining = regular_wait - (now - self._last_request_at)
 
-            elapsed = now - self._last_request_at
-            remaining = wait - elapsed
+            if retry_after is not None:
+                # Важно: время медленного ответа не вычитается из Retry-After. Отсчёт
+                # начинается в момент получения ответа, а не начала запроса.
+                received_at = (
+                    retry_after_received_at
+                    if retry_after_received_at is not None
+                    else now
+                )
+                retry_remaining = retry_after - (now - received_at)
+                remaining = max(remaining, retry_remaining)
+
             if remaining > 0:
-                self._sleep(remaining)
+                if self._sleep is not None:
+                    # Инжектированный sleep нужен для мгновенных тестов с часами.
+                    self._sleep(remaining)
+                elif self._stop_event.wait(remaining):
+                    raise SourceNetworkError("запрос прерван остановкой бота")
+            if self._stop_event.is_set():
+                raise SourceNetworkError("запрос прерван остановкой бота")
             self._last_request_at = self._clock()
 
     @staticmethod
@@ -194,21 +256,35 @@ class ThermosSource(GiftSource):
 
         attempt = 0
         retry_after: Optional[float] = None
+        retry_after_received_at: Optional[float] = None
         while True:
-            self._wait_before_request(retry_after, attempt)
+            self._wait_before_request(
+                retry_after, attempt, retry_after_received_at
+            )
             try:
-                response = self._client.request(
-                    method, url, content=content, headers=headers
-                )
+                with self._client_lock:
+                    response = self._client.request(
+                        method, url, content=content, headers=headers
+                    )
+                response_received_at = self._clock()
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 if attempt < self._max_retries:
                     attempt += 1
                     retry_after = None
+                    retry_after_received_at = None
                     continue
                 raise SourceNetworkError(
                     f"сбой сети/таймаут при запросе {method} {url}: {exc}"
                 ) from exc
+            except RuntimeError as exc:
+                if self._stop_event.is_set():
+                    raise SourceNetworkError(
+                        f"запрос прерван остановкой бота: {exc}"
+                    ) from exc
+                raise
 
+            if self._stop_event.is_set():
+                raise SourceNetworkError("запрос прерван остановкой бота")
             status = response.status_code
             if 200 <= status < 300:
                 return response
@@ -216,6 +292,9 @@ class ThermosSource(GiftSource):
                 if attempt < self._max_retries:
                     attempt += 1
                     retry_after = self._parse_retry_after(response)
+                    retry_after_received_at = (
+                        response_received_at if status == 429 else None
+                    )
                     continue
                 raise SourceHTTPError(
                     status, url=url, body=response.text[:500]
@@ -308,6 +387,15 @@ class ThermosSource(GiftSource):
 
     @staticmethod
     def _build_search_body(filters: SearchFilters) -> dict[str, Any]:
+        for name, value in (("page", filters.page), ("per_page", filters.per_page)):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise SourceConfigError(f"{name} должен быть целым числом, получено {value!r}")
+        if filters.page < 1:
+            raise SourceConfigError(f"page должен быть не меньше 1, получено {filters.page}")
+        if not 1 <= filters.per_page <= 20:
+            raise SourceConfigError(
+                f"per_page должен быть от 1 до 20, получено {filters.per_page}"
+            )
         body: dict[str, Any] = {
             "page": filters.page,
             "per_page": filters.per_page,

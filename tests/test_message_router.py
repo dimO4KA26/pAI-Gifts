@@ -9,8 +9,11 @@ from bot.services.access import AccessPolicy
 from bot.services.gift_service import GiftService
 from bot.services.message_router import MessageRouter, split_command
 from bot.services.texts import (
+    COMMANDS_LIST_TEXT,
     DENIAL_TEXT,
     HELP_TEXT,
+    NOTIFICATIONS_STATUS_UNAVAILABLE_TEXT,
+    NOTIFICATIONS_UNAVAILABLE_TEXT,
     SETUP_HINT_TEXT,
     SETUP_START_TEXT,
     START_TEXT,
@@ -67,10 +70,34 @@ class TestCommands:
     def test_help(self):
         reply = make_router().handle_message("/help", 424242)
         assert reply == HELP_TEXT
-        # В /help понятные рабочие примеры.
-        assert "/search Xmas Stocking; модель=Snow" in reply
+        # В /help только команды без предположительно несуществующих атрибутов.
+        assert "/search Xmas Stocking" in reply
+        assert "модель=Snow" not in reply
         assert "до=10.5" in reply
         assert "/models Xmas Stocking" in reply
+        assert "0 < разница <= 99" in reply
+        assert "/add Xmas Stocking; разница=15" in reply
+
+    def test_disabled_status_has_separate_text(self):
+        router = make_router()
+        assert router.handle_message("/status", 424242) == (
+            NOTIFICATIONS_STATUS_UNAVAILABLE_TEXT
+        )
+        assert router.handle_message("/pause", 424242) == (
+            NOTIFICATIONS_UNAVAILABLE_TEXT
+        )
+        assert (
+            NOTIFICATIONS_STATUS_UNAVAILABLE_TEXT
+            != NOTIFICATIONS_UNAVAILABLE_TEXT
+        )
+
+    def test_unknown_command_list_is_synchronized_with_help(self):
+        unknown = make_router().handle_message("/unknown", 424242)
+        assert COMMANDS_LIST_TEXT in unknown
+        assert COMMANDS_LIST_TEXT in UNKNOWN_MESSAGE_TEXT
+        for command in COMMANDS_LIST_TEXT.split(", "):
+            assert command in unknown
+            assert command in HELP_TEXT
 
     def test_search_forwarded_to_service(self):
         source = FakeGiftSource()

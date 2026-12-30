@@ -17,6 +17,7 @@ from bot.services.notification_service import (
 )
 from bot.sources.exceptions import SourceHTTPError, SourceNetworkError
 from bot.sources.models import (
+    BuyOrderLevel,
     BuyOrderResult,
     BuyOrderTop,
     Collection,
@@ -37,6 +38,25 @@ class FakeSender:
     def send(self, text: str, buttons=()) -> bool:
         self.messages.append((text, buttons))
         return self.result
+
+
+def running_event_loop():
+    import asyncio
+
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever)
+    thread.start()
+    return loop, thread
+
+
+def stop_event_loop(loop, thread, sender=None):
+    import asyncio
+
+    if sender is not None:
+        asyncio.run_coroutine_threadsafe(sender.drain_pending(), loop).result(2)
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join(2)
+    loop.close()
 
 
 class Clock:
@@ -87,6 +107,15 @@ def service(source, db, sender, *, limit=10, clock=None, now=NOW):
     )
 
 
+def initialized_service(tmp_path, lots, *, sender=None):
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking", model="Snow")
+    sender = sender or FakeSender()
+    svc = service(source_for(lots), db, sender)
+    svc.run_cycle()  # первичная индексация
+    return db, svc, sender
+
+
 def test_first_check_only_indexes_new_filter(tmp_path):
     cheap, expensive = pair()
     db = storage(tmp_path)
@@ -97,6 +126,32 @@ def test_first_check_only_indexes_new_filter(tmp_path):
     assert sender.messages == []
     assert db.is_filter_initialized(1)
     assert db.count_seen_lots() == 2
+
+
+def test_unknown_model_pairs_are_excluded_from_automatic_notifications(tmp_path):
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking")
+    unknown_a = make_lot(external_id="unknown-a", number=1, model=None, price_nano=6_000_000_000)
+    unknown_b = make_lot(external_id="unknown-b", number=2, model=None, price_nano=10_000_000_000)
+    sender = FakeSender()
+    svc = service(source_for([unknown_a, unknown_b]), db, sender)
+    svc.run_cycle()
+    newer_a = make_lot(external_id="new-unknown-a", number=3, model=None, price_nano=5_000_000_000)
+    newer_b = make_lot(external_id="new-unknown-b", number=4, model=None, price_nano=9_000_000_000)
+    replace_source(svc, source_for([newer_a, newer_b, unknown_a, unknown_b]))
+    assert svc.run_cycle() == 0
+    assert sender.messages == []
+
+
+def test_foreign_collection_pairs_are_excluded_from_automatic_notifications(tmp_path):
+    db = storage(tmp_path)
+    saved = db.add_filter("Xmas Stocking")
+    foreign_a = make_lot(collection="Lol Pop", external_id="foreign-a", number=1, price_nano=5_000_000_000)
+    foreign_b = make_lot(collection="Lol Pop", external_id="foreign-b", number=2, price_nano=9_000_000_000)
+    target = make_lot(external_id="target", number=3, price_nano=6_000_000_000)
+    svc = service(source_for([foreign_a, foreign_b, target]), db, FakeSender())
+    deals = svc._find_unseen_deals(saved, [foreign_a, foreign_b, target])  # noqa: SLF001
+    assert deals == []
 
 
 def test_second_check_sends_new_lot_and_price_drop_only(tmp_path):
@@ -137,6 +192,68 @@ def test_missing_or_changed_lot_is_not_sent(tmp_path):
     replace_source(svc, changed)
     assert svc.run_cycle() == 0
     assert sender.messages == []
+
+
+def test_status_distinguishes_vanished_lot_from_get_network_failure(tmp_path):
+    cheap, expensive = pair()
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking", model="Snow")
+    svc = service(source_for([cheap, expensive]), db, FakeSender())
+    svc.run_cycle()
+    newer, next_new = pair("newer", 6_000_000_000, number=2)
+    missing = source_for([newer, cheap, expensive, next_new])
+    missing.get_lot_error = SourceHTTPError(404, "https://example.invalid", "gone")
+    replace_source(svc, missing)
+    assert svc.run_cycle() == 0
+    status = svc.status()
+    assert "исчезнувших лотов (404) — 1" in status
+    assert "сбоев 0" in status
+    assert "Последняя ошибка: нет" in status
+
+    changed = source_for([newer, cheap, expensive, next_new])
+    changed.get_lot_error = SourceNetworkError("сеть оборвалась")
+    replace_source(svc, changed)
+    assert svc.run_cycle() == 0
+    status = svc.status()
+    assert "сбоев 1" in status
+    assert "Последняя ошибка: нет" not in status
+    assert "сеть оборвалась" in status
+
+
+def test_status_reports_send_false_as_delivery_failure(tmp_path):
+    cheap, expensive = pair()
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking", model="Snow")
+    sender = FakeSender(False)
+    svc = service(source_for([cheap, expensive]), db, sender)
+    svc.run_cycle()
+    newer, next_new = pair("newer", 6_000_000_000, number=2)
+    replace_source(svc, source_for([newer, cheap, expensive, next_new]))
+    assert svc.run_cycle() == 0
+    status = svc.status()
+    assert "Ошибок доставки: 1" in status
+    assert "Последняя ошибка: нет" not in status
+    assert "sender.send returned False" in status
+
+
+def test_status_reports_three_get_failures(tmp_path):
+    cheap, expensive = pair("base", 10_000_000_000, "Base", 1)
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking")
+    svc = service(source_for([cheap, expensive]), db, FakeSender())
+    svc.run_cycle()
+    lots = [cheap, expensive]
+    for index, model in enumerate(("One", "Two", "Three"), start=1):
+        new, new_next = pair(f"new-{index}", 6_000_000_000, model, number=index * 2 + 1)
+        lots.extend((new, new_next))
+    broken = source_for(lots)
+    broken.get_lot_error = SourceNetworkError("GET failed")
+    replace_source(svc, broken)
+    assert svc.run_cycle() == 0
+    status = svc.status()
+    assert "сбоев 3" in status
+    assert "Последняя ошибка: нет" not in status
+    assert status.count("GET new-") == 3
 
 
 def test_failed_send_does_not_mark_sent(tmp_path):
@@ -236,6 +353,113 @@ def test_cycles_do_not_overlap(tmp_path):
     thread.join(2)
 
 
+def test_pause_during_get_prevents_send(tmp_path):
+    cheap, expensive = pair()
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking", model="Snow")
+    sender = FakeSender()
+    svc = service(source_for([cheap, expensive]), db, sender)
+    svc.run_cycle()
+    last_success = svc._last_success  # noqa: SLF001
+    newer, next_new = pair("newer", 6_000_000_000, number=2)
+    get_started = threading.Event()
+    release_get = threading.Event()
+
+    class BlockingGetSource(FakeGiftSource):
+        def get_lot(self, marketplace, external_id):
+            get_started.set()
+            assert release_get.wait(2)
+            return super().get_lot(marketplace, external_id)
+
+    blocking = BlockingGetSource(
+        search_result=SearchResult([newer, cheap, expensive, next_new], 4, 1, 1),
+        lots={(lot.marketplace, lot.external_id): lot for lot in (newer, cheap, expensive, next_new)},
+    )
+    replace_source(svc, blocking)
+    thread = threading.Thread(target=svc.run_cycle)
+    thread.start()
+    assert get_started.wait(2)
+    svc.pause()
+    release_get.set()
+    thread.join(2)
+    assert not thread.is_alive()
+    assert sender.messages == []
+    assert not db.is_sent("MRKT", "newer", 6_000_000_000)
+    assert "Пауза: да" in svc.status()
+    assert svc._last_success == last_success  # noqa: SLF001
+
+
+def test_manual_check_and_auto_cycle_do_not_duplicate_during_get(tmp_path):
+    cheap, expensive = pair()
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking", model="Snow")
+    sender = FakeSender()
+    svc = service(source_for([cheap, expensive]), db, sender)
+    svc.run_cycle()
+    newer, next_new = pair("newer", 6_000_000_000, number=777)
+    get_started = threading.Event()
+    release_get = threading.Event()
+
+    class BlockingGetSource(FakeGiftSource):
+        def get_lot(self, marketplace, external_id):
+            if external_id == "newer":
+                get_started.set()
+                assert release_get.wait(2)
+                assert not db._connection.in_transaction  # noqa: SLF001
+            return super().get_lot(marketplace, external_id)
+
+    lots = [newer, cheap, expensive, next_new]
+    blocking = BlockingGetSource(
+        search_result=SearchResult(lots, len(lots), 1, 1),
+        lots={(lot.marketplace, lot.external_id): lot for lot in lots},
+    )
+    replace_source(svc, blocking)
+    thread = threading.Thread(target=svc.run_cycle)
+    thread.start()
+    assert get_started.wait(2)
+    router = MessageRouter(
+        AccessPolicy(str(OWNER)),
+        object(),
+        svc._filters,  # noqa: SLF001 — тот же стор, но независимый сервис отбора
+        svc,
+    )
+    manual = router.handle_message_reply("/check", OWNER)
+    assert "#777 —" not in manual.text
+    assert db.is_deal_claimed("MRKT", "newer", 6_000_000_000)
+    manual.finish()
+    release_get.set()
+    thread.join(2)
+    assert not thread.is_alive()
+    assert len(sender.messages) == 1
+    assert "#777" in sender.messages[0][0]
+    assert db.is_sent("MRKT", "newer", 6_000_000_000)
+
+
+def test_manual_claim_blocks_auto_until_manual_delivery(tmp_path):
+    cheap, expensive = pair()
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking", model="Snow")
+    sender = FakeSender()
+    svc = service(source_for([cheap, expensive]), db, sender)
+    svc.run_cycle()
+    newer, next_new = pair("newer", 6_000_000_000, number=777)
+    lots = [newer, cheap, expensive, next_new]
+    replace_source(svc, source_for(lots))
+    router = MessageRouter(
+        AccessPolicy(str(OWNER)), object(), svc._filters, svc  # noqa: SLF001
+    )
+    manual = router.handle_message_reply("/check", OWNER)
+    assert "#777 —" in manual.text
+    assert svc.run_cycle() == 0
+    assert sender.messages == []
+    manual.deliver()
+    manual.finish()
+    assert db.is_sent("MRKT", "newer", 6_000_000_000) is False
+    assert db.is_new_lot("MRKT", "newer", 6_000_000_000) is False
+    assert svc.run_cycle() == 0
+    assert sender.messages == []
+
+
 def test_pause_resume_status_and_test_commands(tmp_path):
     db = storage(tmp_path)
     sender = FakeSender()
@@ -305,6 +529,8 @@ def test_notification_contains_msk_floor_bid_button_and_disclaimer(tmp_path):
     assert "МСК" in text
     assert "Floor коллекции: 8 TON" in text
     assert "на всю коллекцию" in text
+    assert "Среди проверенных" in text
+    assert "просмотрено 4 лотов" in text
     assert buttons and buttons[0].url.startswith("https://t.me/nft/")
     assert DISCLAIMER in text
 
@@ -399,6 +625,84 @@ def test_bid_scope_marks_mismatched_attributes(tmp_path):
     assert "НЕ совпадает с лотом" in text
 
 
+def test_notification_missing_top_with_levels_is_not_called_no_orders(tmp_path):
+    cheap, expensive = pair()
+    db = storage(tmp_path)
+    saved = db.add_filter("Xmas Stocking", model="Snow")
+    svc = service(source_for([cheap, expensive]), db, FakeSender())
+    deal = svc._find_unseen_deals(saved, [cheap, expensive])[0]  # noqa: SLF001
+    replace_source(
+        svc,
+        source_for(
+            [cheap, expensive],
+            bid=BuyOrderResult(
+                top=None,
+                levels=[BuyOrderLevel(price_nano=6_500_000_000)],
+            ),
+        ),
+    )
+    text = svc._format(deal, NOW).text  # noqa: SLF001
+    assert "top не пришёл" in text
+    assert "лучшую заявку не определяем" in text
+    assert "Лучшая заявка на покупку: нет" not in text
+
+
+def test_notification_partially_unknown_bid_attributes_are_honest(tmp_path):
+    cheap, expensive = pair()
+    cheap = make_lot(
+        external_id=cheap.external_id,
+        number=cheap.number,
+        price_nano=cheap.price_nano,
+        model="Snow",
+        backdrop=None,
+    )
+    expensive = make_lot(
+        external_id=expensive.external_id,
+        number=expensive.number,
+        price_nano=expensive.price_nano,
+        model="Snow",
+    )
+    db = storage(tmp_path)
+    saved = db.add_filter("Xmas Stocking", model="Snow")
+    bid = BuyOrderResult(
+        top=BuyOrderTop(price_nano=6_500_000_000, model="Snow", backdrop="Red"),
+        levels=[],
+    )
+    svc = service(source_for([cheap, expensive], bid=bid), db, FakeSender())
+    deal = svc._find_unseen_deals(saved, [cheap, expensive])[0]  # noqa: SLF001
+    text = svc._format(deal, NOW).text  # noqa: SLF001
+    assert "не подтверждено" in text
+    assert "на этот подарок" not in text
+
+
+def test_notification_unrestricted_known_bid_attribute_is_honest(tmp_path):
+    cheap, expensive = pair()
+    cheap = make_lot(
+        external_id=cheap.external_id,
+        number=cheap.number,
+        price_nano=cheap.price_nano,
+        model="Snow",
+        backdrop="Red",
+    )
+    expensive = make_lot(
+        external_id=expensive.external_id,
+        number=expensive.number,
+        price_nano=expensive.price_nano,
+        model="Snow",
+    )
+    db = storage(tmp_path)
+    saved = db.add_filter("Xmas Stocking", model="Snow")
+    bid = BuyOrderResult(
+        top=BuyOrderTop(price_nano=6_500_000_000, model="Snow"),
+        levels=[],
+    )
+    svc = service(source_for([cheap, expensive], bid=bid), db, FakeSender())
+    deal = svc._find_unseen_deals(saved, [cheap, expensive])[0]  # noqa: SLF001
+    text = svc._format(deal, NOW).text  # noqa: SLF001
+    assert "заявка не ограничена фон" in text
+    assert "на этот подарок" not in text
+
+
 def test_retry_after_wait_is_capped(monkeypatch):
     import asyncio
 
@@ -427,6 +731,98 @@ def test_retry_after_wait_is_capped(monkeypatch):
     sender = TelegramNotificationSender(bot, OWNER, asyncio.new_event_loop(), max_retries=1)
     assert asyncio.run(sender._send("текст", ())) is True
     assert slept == [300.0]
+
+
+def test_public_sender_send_returns_delivery_result():
+    import asyncio
+
+    from bot.telegram.sender import TelegramNotificationSender
+
+    class FakeBot:
+        async def send_message(self, chat_id, text, **kwargs):
+            return True
+
+    loop, thread = running_event_loop()
+    try:
+        sender = TelegramNotificationSender(FakeBot(), OWNER, loop, timeout_seconds=1)
+        assert sender.send("уведомление", ()) is True
+    finally:
+        stop_event_loop(loop, thread, sender)
+
+
+def test_public_sender_send_false_from_telegram_is_not_success():
+    import asyncio
+
+    from bot.telegram.sender import TelegramNotificationSender
+
+    class FakeBot:
+        async def send_message(self, chat_id, text, **kwargs):
+            return False
+
+    loop, thread = running_event_loop()
+    try:
+        sender = TelegramNotificationSender(FakeBot(), OWNER, loop, timeout_seconds=1)
+        assert sender.send("уведомление", ()) is False
+    finally:
+        stop_event_loop(loop, thread, sender)
+
+
+def test_public_sender_send_timeout_returns_false_and_cancels():
+    import asyncio
+
+    from bot.telegram.sender import TelegramNotificationSender
+
+    started = threading.Event()
+
+    class FakeBot:
+        async def send_message(self, chat_id, text, **kwargs):
+            started.set()
+            await asyncio.Event().wait()
+            return True
+
+    loop, thread = running_event_loop()
+    try:
+        sender = TelegramNotificationSender(FakeBot(), OWNER, loop, timeout_seconds=0.05)
+        before = time.monotonic()
+        assert sender.send("уведомление", ()) is False
+        assert time.monotonic() - before < 1
+        assert started.is_set()
+        asyncio.run_coroutine_threadsafe(sender.drain_pending(), loop).result(2)
+        assert not sender._pending_tasks  # noqa: SLF001
+        assert not sender._future_tasks  # noqa: SLF001
+    finally:
+        sender.cancel_pending()
+        stop_event_loop(loop, thread, sender)
+
+
+def test_public_sender_cancel_pending_interrupts_active_send():
+    import asyncio
+
+    from bot.telegram.sender import TelegramNotificationSender
+
+    started = threading.Event()
+
+    class FakeBot:
+        async def send_message(self, chat_id, text, **kwargs):
+            started.set()
+            await asyncio.Event().wait()
+            return True
+
+    loop, thread = running_event_loop()
+    sender = TelegramNotificationSender(FakeBot(), OWNER, loop, timeout_seconds=5)
+    result = []
+    try:
+        worker = threading.Thread(target=lambda: result.append(sender.send("уведомление", ())))
+        worker.start()
+        assert started.wait(2)
+        sender.cancel_pending()
+        worker.join(2)
+        assert not worker.is_alive()
+        assert result == [False]
+        assert sender.send("после закрытия", ()) is False
+    finally:
+        sender.cancel_pending()
+        stop_event_loop(loop, thread, sender)
 
 
 def test_sender_places_one_button_per_row():

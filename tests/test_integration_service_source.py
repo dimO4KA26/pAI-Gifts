@@ -37,7 +37,7 @@ class TestSearchThroughRealSource:
             [
                 httpx.Response(200, json=sample("collections.json")),
                 httpx.Response(200, json=sample("collection_attributes.json")),
-                httpx.Response(200, json=sample("search_price_asc.json")),
+                httpx.Response(200, json=sample("search_tama_gadget.json")),
             ]
         )
         reply = service.search("tama gadget; модель=vivid sky; до=10")
@@ -45,6 +45,9 @@ class TestSearchThroughRealSource:
         assert "Найдено лотов: 4" in reply
         assert "7.65 TON" in reply  # цена из нанотонов целочисленным форматом
         assert "ВЫСТАВЛЕНИЯ" in reply
+        assert "Tama Gadget" in reply
+        assert "Desk Calendar" not in reply
+        assert "Lol Pop" not in reply
 
         # Тело поиска собрано из каноничных имён и границ цены без float.
         search_request = transport.requests[2]
