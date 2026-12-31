@@ -277,6 +277,19 @@ class TestImageFetchingValidation:
         assert validate_image_url("https://cdn.thermos.gifts:8443/a.png") is False
         assert validate_image_url(None) is False
 
+    def test_swap_coffee_only_exact_cdn_host_over_https(self):
+        # Живой Thermos: иконки моделей и картинки лотов — https://cdn.swap.coffee/...
+        assert validate_image_url("https://cdn.swap.coffee/models/icy-zebra.webp") is True
+        # Поддомен именно этого нужного хоста тоже разрешается.
+        assert validate_image_url("https://img.cdn.swap.coffee/a.webp") is True
+        # Широкий домен swap.coffee целиком НЕ добавляли.
+        assert validate_image_url("https://swap.coffee/a.webp") is False
+        assert validate_image_url("https://evil-swap.coffee/a.webp") is False
+        assert validate_image_url("https://evilcdn.swap.coffee/a.webp") is False
+        # Только https: http на том же хосте отклоняется.
+        assert validate_image_url("http://cdn.swap.coffee/a.webp") is False
+        assert fetch_image_bytes("http://cdn.swap.coffee/a.webp") is None
+
     def test_extra_allowed_host(self):
         assert validate_image_url("https://cdn.example/a.png", allowed_hosts=("cdn.example",)) is True
 

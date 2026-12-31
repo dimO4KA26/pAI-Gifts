@@ -81,12 +81,17 @@ IMAGE_MAX_BYTES = 512 * 1024
 IMAGE_TIMEOUT_SECONDS = 5.0
 _IMAGE_USER_AGENT = "pai-gifts/0.1 (+https://github.com/dimO4KA26/pAI-Gifts)"
 
-# Проверенные хосты картинок: домены Thermos и Telegram. Другие хосты –
+# Проверенные хосты картинок: домены Thermos и Telegram, а также точный
+# хост cdn.swap.coffee (живой Thermos отдаёт с него иконки моделей 128x128
+# webp и картинки лотов; подтверждён на живом Thermos API). Запись
+# "cdn.swap.coffee" разрешает только этот хост и его поддомены (правило
+# равенства или суффикса с точкой в _host_allowed), но НЕ весь swap.coffee. Другие хосты –
 # только если явно переданы в allowed_hosts (см. ScannerService).
 ALLOWED_IMAGE_HOST_SUFFIXES: tuple[str, ...] = (
     "thermos.gifts",
     "telegram.org",
     "telegra.ph",
+    "cdn.swap.coffee",
 )
 
 
