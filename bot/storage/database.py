@@ -11,7 +11,7 @@
 — ``model_colors``: кэш доминирующего цвета модели (collection + model —
   целые r/g/b 0..255), чтобы сканер PORTALS не скачивал картинку модели
   повторно при каждом скане;
-— ``scan_rules``: сохранённые правила сканера находок PORTALS (коллекция,
+— ``scan_rules``: сохранённые правила сканера находок (коллекция, рынки,
   максимум цены в целых нанотонах, требуемые признаки монохром/редкая
   модель/красивый номер/тёмный фон, минимальная скидка от floor модели
   точным Decimal-строкой, enabled/initialized);
@@ -30,6 +30,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 from dataclasses import dataclass
@@ -109,7 +110,7 @@ class SavedFilter:
 
 @dataclass(frozen=True)
 class SavedScanRule:
-    """Сохранённое правило сканера находок PORTALS (строка таблицы scan_rules).
+    """Сохранённое правило сканера находок (строка таблицы scan_rules).
 
     Цены — целые нанотоны (int или None); min_discount_model_pct — точный
     Decimal (в базе строкой) или None, если скидку от floor модели не требуют.
@@ -126,6 +127,7 @@ class SavedScanRule:
     enabled: bool = True
     initialized: bool = False
     created_at: str = ""
+    markets: tuple[str, ...] = ("PORTALS",)
 
     @property
     def min_discount_model_pct_text(self) -> Optional[str]:
@@ -313,10 +315,25 @@ CREATE TABLE IF NOT EXISTS model_colors (
 )
 """
 
+
+def normalize_scan_markets(markets: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+    """Непустой набор рынков: без пробелов, верхний регистр, стабильный порядок.
+
+    Список сериализуется в JSON; перестановка и повторение рынков не меняют
+    идентичность правила. Доступность рынка проверяется на границе источника/API.
+    """
+    if not isinstance(markets, (tuple, list)) or not markets:
+        raise ValueError("markets должен быть непустым списком рынков")
+    if any(not isinstance(name, str) or not name.strip() for name in markets):
+        raise ValueError("названия рынков должны быть непустыми строками")
+    return tuple(sorted({name.strip().upper() for name in markets}))
+
+
 _CREATE_SCAN_RULES_SQL = """
 CREATE TABLE IF NOT EXISTS scan_rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     collection TEXT NOT NULL,
+    markets TEXT NOT NULL DEFAULT '["PORTALS"]',
     max_price_nano INTEGER,
     require_monochrome INTEGER NOT NULL DEFAULT 0,
     require_rare_model INTEGER NOT NULL DEFAULT 0,
@@ -411,6 +428,15 @@ class FilterStorage:
                 if "initialized" not in columns:
                     self._connection.execute(
                         "ALTER TABLE filters ADD COLUMN initialized INTEGER NOT NULL DEFAULT 0"
+                    )
+                scan_columns = {
+                    row["name"]
+                    for row in self._connection.execute("PRAGMA table_info(scan_rules)")
+                }
+                if "markets" not in scan_columns:
+                    self._connection.execute(
+                        "ALTER TABLE scan_rules ADD COLUMN markets TEXT NOT NULL"
+                        " DEFAULT '[\"PORTALS\"]'"
                     )
                 self._connection.commit()
         except Exception:
@@ -819,12 +845,13 @@ class FilterStorage:
             ).fetchone()
         return int(row["n"])
 
-    # -- правила сканера PORTALS ----------------------------------------------------
+    # -- правила сканера ------------------------------------------------------------
 
     def add_scan_rule(
         self,
         collection: str,
         *,
+        markets: tuple[str, ...] | list[str] = ("PORTALS",),
         max_price_nano: Optional[int] = None,
         require_monochrome: bool = False,
         require_rare_model: bool = False,
@@ -837,6 +864,7 @@ class FilterStorage:
         if not isinstance(collection, str) or not collection.strip():
             raise ValueError("коллекция правила сканера обязательна и не должна быть пустой")
         clean_collection = collection.strip()
+        clean_markets = normalize_scan_markets(markets)
         clean_price = _validate_price_nano(max_price_nano)
         for flag_name, flag_value in (
             ("require_monochrome", require_monochrome),
@@ -858,12 +886,13 @@ class FilterStorage:
             with connection:
                 cursor = connection.execute(
                     "INSERT INTO scan_rules"
-                    " (collection, max_price_nano, require_monochrome,"
+                    " (collection, markets, max_price_nano, require_monochrome,"
                     "  require_rare_model, require_nice_number, require_dark_backdrop,"
                     "  min_discount_model_pct, enabled, initialized, created_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
                     (
                         clean_collection,
+                        json.dumps(clean_markets),
                         clean_price,
                         int(require_monochrome),
                         int(require_rare_model),
@@ -880,6 +909,7 @@ class FilterStorage:
         return SavedScanRule(
             id=rule_id,
             collection=clean_collection,
+            markets=clean_markets,
             max_price_nano=clean_price,
             require_monochrome=require_monochrome,
             require_rare_model=require_rare_model,
@@ -1177,6 +1207,7 @@ class FilterStorage:
         return SavedScanRule(
             id=int(row["id"]),
             collection=row["collection"],
+            markets=normalize_scan_markets(json.loads(row["markets"])),
             max_price_nano=(
                 int(row["max_price_nano"])
                 if row["max_price_nano"] is not None
