@@ -236,7 +236,32 @@ def test_search_rejects_bool_price(tmp_path):
     assert with_client(tmp_path, collections_source(), scenario)
 
 
-def test_search_rejects_one_price_bound(tmp_path):
+def test_search_only_max_price_is_200_and_sends_do_with_min_zero(tmp_path):
+    # Как в /search бота: одна верхняя граница допустима; нижняя — 0 (добавляет парсер).
+    source = collections_source()
+
+    async def scenario(client):
+        response = await client.post(
+            "/api/search",
+            json={"collection": "Xmas Stocking", "price_max_ton": "7.5"},
+            headers=fresh_headers(),
+        )
+        assert response.status == 200
+        data = await response.json()
+        assert data["lots"]
+        return True
+
+    # FakeGiftSource не фильтрует по цене; проверяем, что уходит в источник.
+    assert with_client(tmp_path, source, scenario)
+    sent = source.search_calls[-1]
+    assert sent.price_min == 0
+    assert sent.price_max == 7_500_000_000
+
+
+def test_search_only_min_price_is_400_like_bot(tmp_path):
+    # Бот отклоняет «от» без «до» (Thermos требует верхнюю границу) — API то же самое.
+    source = collections_source()
+
     async def scenario(client):
         response = await client.post(
             "/api/search",
@@ -244,9 +269,101 @@ def test_search_rejects_one_price_bound(tmp_path):
             headers=fresh_headers(),
         )
         assert response.status == 400
+        assert "price_max_ton" in (await response.json())["error"]
+        return True
+
+    assert with_client(tmp_path, source, scenario)
+    assert source.search_calls == []
+
+
+def test_search_both_bounds_send_from_and_to(tmp_path):
+    source = collections_source()
+
+    async def scenario(client):
+        response = await client.post(
+            "/api/search",
+            json={"collection": "Xmas Stocking", "price_min_ton": "2", "price_max_ton": "4"},
+            headers=fresh_headers(),
+        )
+        assert response.status == 200
+        return True
+
+    assert with_client(tmp_path, source, scenario)
+    sent = source.search_calls[-1]
+    assert (sent.price_min, sent.price_max) == (2_000_000_000, 4_000_000_000)
+
+
+def test_deal_only_max_price_is_200(tmp_path):
+    subject = make_lot(external_id="s", price_nano=5_000_000_000, model="Snow", number=1)
+    next_lot = make_lot(external_id="n", price_nano=9_000_000_000, model="Snow", number=2)
+    source = collections_source()
+    source.search_result = SearchResult(items=[subject, next_lot], count=2, page=1, pages=1)
+
+    async def scenario(client):
+        response = await client.post(
+            "/api/deal",
+            json={"collection": "Xmas Stocking", "price_max_ton": "10"},
+            headers=fresh_headers(),
+        )
+        assert response.status == 200
+        data = await response.json()
+        assert data["found"] is True
+        assert data["subject"]["price_ton"] == "5"
+        # Как в боте: «до» для /deal применяется к выбору основного лота.
+        assert any("до=" in note for note in data["notes"])
+        return True
+
+    assert with_client(tmp_path, source, scenario)
+
+
+def test_deal_only_min_price_is_400(tmp_path):
+    async def scenario(client):
+        response = await client.post(
+            "/api/deal",
+            json={"collection": "Xmas Stocking", "price_min_ton": "5"},
+            headers=fresh_headers(),
+        )
+        assert response.status == 400
         return True
 
     assert with_client(tmp_path, collections_source(), scenario)
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    ["Snow\nзначит", "Snow\rX", "Snow\tX", "Snow\x00X"],
+)
+def test_name_with_line_break_or_control_char_is_400_with_clear_message(tmp_path, bad_value):
+    # Раньше переводы строк сворачивались в пробелы и проходили молча.
+    async def scenario(client):
+        response = await client.post(
+            "/api/search",
+            json={"collection": "Xmas Stocking", "model": bad_value},
+            headers=fresh_headers(),
+        )
+        assert response.status == 400
+        message = (await response.json())["error"]
+        assert "недопустимые символы" in message
+        assert "«model»" in message
+        return True
+
+    assert with_client(tmp_path, collections_source(), scenario)
+
+
+def test_collection_with_newline_is_rejected_before_lookup(tmp_path):
+    source = collections_source()
+
+    async def scenario(client):
+        response = await client.post(
+            "/api/search",
+            json={"collection": "Xmas\nStocking"},
+            headers=fresh_headers(),
+        )
+        assert response.status == 400
+        return True
+
+    assert with_client(tmp_path, source, scenario)
+    assert source.search_calls == []
 
 
 def test_search_rejects_separator_characters(tmp_path):

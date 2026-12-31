@@ -131,6 +131,10 @@ def _name_field(body: dict[str, Any], key: str, *, required: bool = False) -> Op
         return None
     if not isinstance(value, str):
         raise ApiError(400, f"поле «{key}» должно быть строкой")
+    # Запрещённые символы ищем в ИСХОДНОЙ строке: иначе переводы строк
+    # сворачиваются в пробелы и молча проходят.
+    if _FORBIDDEN_IN_NAMES.search(value):
+        raise ApiError(400, f"поле «{key}» содержит недопустимые символы (; = или перевод строки)")
     cleaned = " ".join(value.split())
     if not cleaned:
         if required:
@@ -138,8 +142,6 @@ def _name_field(body: dict[str, Any], key: str, *, required: bool = False) -> Op
         return None
     if len(cleaned) > _NAME_MAX_LENGTH:
         raise ApiError(400, f"поле «{key}» длиннее {_NAME_MAX_LENGTH} символов")
-    if _FORBIDDEN_IN_NAMES.search(cleaned):
-        raise ApiError(400, f"поле «{key}» содержит недопустимые символы (; = или перевод строки)")
     return cleaned
 
 
@@ -195,12 +197,20 @@ def build_search_command(body: dict[str, Any]) -> str:
         value = _name_field(body, key)
         if value:
             parts.append(f"{label}={value}")
+    # Границы цены — как в /search и /deal бота: «до» без «от» допустимо
+    # (нижняя граница 0, её добавляет парсер); «от» без «до» бот отклоняет,
+    # потому что Thermos требует верхнюю границу. Здесь то же правило.
     price_min = _ton_field(body, "price_min_ton")
     price_max = _ton_field(body, "price_max_ton")
-    if (price_min is None) != (price_max is None):
-        raise ApiError(400, "для цены укажите обе границы: price_min_ton и price_max_ton, или ни одной")
+    if price_min is not None and price_max is None:
+        raise ApiError(
+            400,
+            "задан «от», но не задан «до»: Thermos требует верхнюю границу цены. "
+            "Укажите price_max_ton или уберите price_min_ton",
+        )
     if price_min is not None:
         parts.append(f"от={price_min}")
+    if price_max is not None:
         parts.append(f"до={price_max}")
     market = _market_field(body)
     if market:

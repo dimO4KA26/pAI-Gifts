@@ -93,7 +93,8 @@ def _mini_app_config(owner_id: Optional[int]) -> Optional[tuple[str, str, int]]:
         return None
     host = (os.getenv("MINI_APP_HOST") or "").strip() or _MINI_APP_DEFAULT_HOST
     port_text = (os.getenv("MINI_APP_PORT") or "").strip() or str(_MINI_APP_DEFAULT_PORT)
-    if not port_text.isdigit() or not 1 <= int(port_text) <= 65535:
+    # isascii() до int(): юникодные цифры («²») проходят isdigit(), но int() на них падает.
+    if not (port_text.isascii() and port_text.isdigit()) or not 1 <= int(port_text) <= 65535:
         print("ВНИМАНИЕ: MINI_APP_PORT должен быть числом от 1 до 65535 — Mini App выключен.")
         return None
     return url, host, int(port_text)

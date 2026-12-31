@@ -25,10 +25,41 @@
   };
 
   // -- запуск: параметры Telegram из фрагмента адреса ---------------------------
-  const launchParams = new URLSearchParams(location.hash.replace(/^#/, ""));
-  const initData = launchParams.get("tgWebAppData") || "";
-  const themeRaw = launchParams.get("tgWebAppThemeParams") || "";
-  // Убираем данные запуска из адреса сразу после чтения.
+  // Telegram передаёт initData во фрагменте (#tgWebAppData=...). После перезагрузки
+  // внутри WebView фрагмента может не быть — тогда берём копию из sessionStorage.
+  // Хранилище может быть запрещено: все обращения к нему под try/catch.
+  const LAUNCH_KEY = "pai-gifts-launch";
+
+  function readLaunchFromHash() {
+    const params = new URLSearchParams(location.hash.replace(/^#/, ""));
+    return {
+      initData: params.get("tgWebAppData") || "",
+      theme: params.get("tgWebAppThemeParams") || "",
+    };
+  }
+
+  function saveLaunch(launch) {
+    try {
+      sessionStorage.setItem(LAUNCH_KEY, JSON.stringify(launch));
+    } catch (_error) { /* хранилище недоступно: работаем без копии */ }
+  }
+
+  function loadLaunch() {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(LAUNCH_KEY) || "null");
+      if (saved && typeof saved.initData === "string") {
+        return { initData: saved.initData, theme: typeof saved.theme === "string" ? saved.theme : "" };
+      }
+    } catch (_error) { /* повреждённая или запрещённая запись — игнорируем */ }
+    return { initData: "", theme: "" };
+  }
+
+  const fromHash = readLaunchFromHash();
+  if (fromHash.initData) saveLaunch(fromHash);
+  const launch = fromHash.initData ? fromHash : loadLaunch();
+  const initData = launch.initData;
+  const themeRaw = launch.theme;
+  // Убираем данные запуска из адреса сразу после чтения (и копию уже сохранили).
   if (location.hash) history.replaceState(null, "", location.pathname + location.search);
 
   function applyTheme() {

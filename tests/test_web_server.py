@@ -85,6 +85,15 @@ def test_mini_app_bad_port_disables(clean_env, port):
     assert bot_main._mini_app_config(OWNER_ID) is None
 
 
+@pytest.mark.parametrize("port", ["²", "８０８０", "٨٠٨٠"])
+def test_mini_app_unicode_digits_port_does_not_crash(clean_env, capsys, port):
+    # «²».isdigit() == True, но int("²") падает с ValueError: до запуска не должно быть падения.
+    clean_env.setenv("MINI_APP_URL", "https://example.com/app")
+    clean_env.setenv("MINI_APP_PORT", port)
+    assert bot_main._mini_app_config(OWNER_ID) is None
+    assert "MINI_APP_PORT" in capsys.readouterr().out
+
+
 def test_env_example_documents_mini_app_defaults():
     text = (ROOT / ".env.example").read_text(encoding="utf-8")
     assert "# MINI_APP_URL=" in text

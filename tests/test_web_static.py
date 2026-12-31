@@ -119,3 +119,20 @@ def test_app_js_has_no_hardcoded_snow_red_hints():
     assert "placeholder: \"например, Xmas Stocking\"" in text
     assert '"Snow"' not in text
     assert '"Red"' not in text
+
+
+def test_session_storage_is_guarded_by_try_catch():
+    # Хранилище может быть запрещено в WebView: каждое обращение — под try/catch.
+    text = (WEBAPP / "app.js").read_text(encoding="utf-8")
+    assert "sessionStorage" in text
+    for call in ("sessionStorage.setItem", "sessionStorage.getItem"):
+        index = text.index(call)
+        window = text[max(0, index - 200):index]
+        assert "try {" in window, f"{call} вне try/catch"
+
+
+def test_no_third_party_telegram_script_is_loaded():
+    # Строгая CSP (script-src 'self'): сторонний telegram-web-app.js не подключаем.
+    text = (WEBAPP / "index.html").read_text(encoding="utf-8")
+    assert "telegram-web-app.js" not in text
+    assert "telegram.org" not in text
