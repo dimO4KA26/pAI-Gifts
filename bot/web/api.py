@@ -27,6 +27,7 @@ from typing import Any, Optional
 from aiohttp import web
 
 from bot.services.deal_service import DealOutcome, order_match_label
+from bot.services.errors import NameNotFoundError, SearchCommandError
 from bot.services.filter_service import FilterService
 from bot.services.formatting import DEAL_DISCLAIMER, SEARCH_LIMIT
 from bot.services.gem_scoring import format_discount_percent
@@ -48,6 +49,7 @@ from bot.services.scanner_service import (
 from bot.services.search_parsing import KNOWN_MARKETS
 from bot.services.ton_units import format_ton, ton_to_nanotons
 from bot.sources.base import GiftSource
+from bot.sources.exceptions import SourceError
 from bot.sources.models import Lot
 from bot.storage.database import SQLITE_MAX_INT, FilterStorage, SavedFilter
 
@@ -66,6 +68,10 @@ MANUAL_CHECK_COOLDOWN_SECONDS = 5.0
 
 MAX_BODY_BYTES = 16 * 1024
 _NAME_MAX_LENGTH = 100
+# Потолок коллекций в одном POST /api/scan: запросы к Thermos идут
+# последовательно, поэтому большой список долго держит пользователя.
+MAX_SCAN_COLLECTIONS = 10
+SCAN_COLLECTION_DELAY_SECONDS = 0.5
 _URL_MAX_LENGTH = 2048
 # Символы, которые разделяют части команды; в значениях полей запрещены.
 _FORBIDDEN_IN_NAMES = re.compile(r"[;=\r\n\x00-\x1f]")
@@ -256,9 +262,73 @@ def _markets_field(body: dict[str, Any]) -> tuple[str, ...]:
     return (market,) if market is not None else ("PORTALS",)
 
 
-def build_scan_options(body: dict[str, Any]) -> ScanOptions:
-    """Собрать параметры POST /api/scan со строгими проверками (без float)."""
+def _clean_collection_name(value: Any, *, field_name: str) -> str:
+    """Одно название коллекции из списка: строка, без запрещённых символов."""
+    if not isinstance(value, str):
+        raise ApiError(400, f"коллекции в «{field_name}» должны быть строками")
+    if _FORBIDDEN_IN_NAMES.search(value):
+        raise ApiError(
+            400,
+            f"название коллекции в «{field_name}» содержит недопустимые символы "
+            "(; = или перевод строки)",
+        )
+    cleaned = " ".join(value.split())
+    if not cleaned:
+        raise ApiError(400, f"название коллекции в «{field_name}» не должно быть пустым")
+    if len(cleaned) > _NAME_MAX_LENGTH:
+        raise ApiError(400, f"название коллекции длиннее {_NAME_MAX_LENGTH} символов")
+    return cleaned
+
+
+def _collections_field(body: dict[str, Any]) -> list[str]:
+    """Коллекции скана: «collections» (1..10) или старый одиночный «collection».
+
+    Дубли (без учёта регистра и лишних пробелов) схлопываются. Пустой список,
+    больше 10, не-строки и запрещённые символы — строго 400.
+    """
+    if "collections" in body and body.get("collections") is not None:
+        raw = body.get("collections")
+        if not isinstance(raw, list):
+            raise ApiError(400, "«collections» должен быть списком названий коллекций")
+        if not raw:
+            raise ApiError(400, "«collections» пуст: укажите от 1 до 10 коллекций")
+        if len(raw) > MAX_SCAN_COLLECTIONS:
+            raise ApiError(
+                400,
+                f"«collections» содержит больше {MAX_SCAN_COLLECTIONS} коллекций: "
+                "за один скан допустимо не больше 10",
+            )
+        result: list[str] = []
+        seen: set[str] = set()
+        for item in raw:
+            cleaned = _clean_collection_name(item, field_name="collections")
+            folded = cleaned.casefold()
+            if folded not in seen:
+                seen.add(folded)
+                result.append(cleaned)
+        return result
     collection = _name_field(body, "collection", required=True) or ""
+    return [collection]
+
+
+def build_scan_options(body: dict[str, Any], collection: Optional[str] = None) -> ScanOptions:
+    """Собрать параметры POST /api/scan со строгими проверками (без float)."""
+    if collection is None:
+        collection = _collections_field(body)[0]
+    else:
+        collection = _clean_collection_name(collection, field_name="collections")
+    return _build_scan_options_for_collection(body, collection)
+
+
+def build_scan_options_list(body: dict[str, Any]) -> list[ScanOptions]:
+    """Параметры скана по каждой коллекции (общие фильтры одинаковы)."""
+    return [
+        _build_scan_options_for_collection(body, name)
+        for name in _collections_field(body)
+    ]
+
+
+def _build_scan_options_for_collection(body: dict[str, Any], collection: str) -> ScanOptions:
     markets = _markets_field(body)
     max_price_ton = _ton_field(body, "max_price_ton")
     discount_text = _percent_field(body, "min_discount_model_pct")
@@ -341,12 +411,31 @@ def _scan_hit_json(hit: ScanHit) -> dict[str, Any]:
     if not data["image_url"]:
         data["image_url"] = safe_https_url(hit.model_image_url)
     assessment = hit.assessment
+    combo = getattr(hit, "monochrome_combo", None)
+    combo_json: Optional[dict[str, Any]] = None
+    if combo is not None:
+        combo_json = {
+            "collection": getattr(combo, "collection", None),
+            "model": getattr(combo, "model", None),
+            "backdrop": getattr(combo, "backdrop", None),
+            "seen_count": assessment.curated_seen_count,
+            "source_channel": getattr(combo, "source_channel", None),
+            "last_post_id": getattr(combo, "last_post_id", None),
+        }
     data.update(
         {
             "reasons": list(hit.reasons),
             "score": hit.score,
             "monochrome": assessment.monochrome,
             "monochrome_fallback": assessment.monochrome_fallback,
+            # Источник монохрома: curated_monochrome (каталог канала,
+            # с seen_count) / color_match (приближённо по цвету иконки) /
+            # fallback (кандидат по тёмному фону) / null.
+            "monochrome_source": assessment.monochrome_source,
+            "curated_monochrome": assessment.curated_monochrome,
+            "curated_seen_count": assessment.curated_seen_count,
+            "color_match_monochrome": assessment.monochrome,
+            "monochrome_combo": combo_json,
             "dark_backdrop": assessment.dark_backdrop,
             "neutral_backdrop": assessment.neutral_backdrop,
             "rare_model": assessment.rare_model,
@@ -683,37 +772,100 @@ async def post_resume(request: web.Request) -> web.Response:
     return json_response({"paused": False, "message": message})
 
 
+def _scan_failure_note(collection: str, error: Exception) -> str:
+    """Понятное предупреждение о частичном сбое без внутренностей ошибки."""
+    if isinstance(error, (NameNotFoundError, SearchCommandError)):
+        detail = " ".join(str(error).split())[:300]
+    elif isinstance(error, SourceError):
+        detail = "источник данных недоступен"
+    else:
+        detail = type(error).__name__
+    return (
+        f"Не удалось просканировать коллекцию «{collection}»: {detail}. "
+        "Показаны результаты по остальным коллекциям."
+    )
+
+
 async def post_scan(request: web.Request) -> web.Response:
     """POST /api/scan: разовый скан находок (по умолчанию PORTALS).
 
+    Принимает «collections» (1..10 названий) или — для совместимости —
+    одиночный «collection». Коллекции сканируются последовательно (между
+    ними пауза), страницы Thermos — не больше 20 лотов (per_page сканера);
+    сбой по одной коллекции не отменяет остальные: предупреждение уходит
+    в «notes», а находки по остальным коллекциям возвращаются как обычно.
+    Если не удалась ни одна коллекция — ошибка пробрасывается как раньше
+    (404 для неизвестной коллекции, 502 для источника и т. д.).
     Авторизация владельца — общий middleware /api/* (401/403 до обработчика).
-    save_rule=true дополнительно сохраняет правило для фоновых уведомлений.
+    save_rule=true дополнительно сохраняет правило для фоновых уведомлений
+    (по одному на каждую успешно просканированную коллекцию).
     """
     ctx = ctx_of(request)
     if ctx.scanner is None:
         raise ApiError(502, "сканер находок не настроен: проверьте OWNER_ID в .env")
+    assert ctx.scanner is not None
     body = read_body(await request.read())
-    options = build_scan_options(body)
+    options_list = build_scan_options_list(body)
     save_rule = _bool_field(body, "save_rule")
-    result = await asyncio.to_thread(ctx.scanner.run_scan, options)
-    saved_rule_id: Optional[int] = None
+
+    results: list[Any] = []
+    notes: list[str] = []
+    failed_collections: list[str] = []
+    first_error: Optional[Exception] = None
+    for index, options in enumerate(options_list):
+        if index:
+            await asyncio.sleep(SCAN_COLLECTION_DELAY_SECONDS)
+        try:
+            result = await asyncio.to_thread(ctx.scanner.run_scan, options)
+        except Exception as error:  # noqa: BLE001 — частичный сбой допустим
+            if first_error is None:
+                first_error = error
+            failed_collections.append(options.collection)
+            notes.append(_scan_failure_note(options.collection, error))
+            continue
+        results.append((options, result))
+
+    if not results:
+        # Ничего не получилось: прежнее поведение (404/502/400 из сканера).
+        if first_error is not None:
+            raise first_error
+        raise ApiError(502, "скан не выполнен")
+
+    saved_rule_ids: list[int] = []
     if save_rule:
-        rule = await asyncio.to_thread(
-            ctx.scanner.save_scan_rule, options, canonical_collection=result.collection
-        )
-        saved_rule_id = rule.id
+        for options, result in results:
+            rule = await asyncio.to_thread(
+                ctx.scanner.save_scan_rule,
+                options,
+                canonical_collection=result.collection,
+            )
+            saved_rule_ids.append(int(rule.id))
+
+    all_hits: list[Any] = []
+    for _options, result in results:
+        all_hits.extend(result.hits)
+    # Общий порядок выдачи: сначала самые сильные находки, затем дешевле.
+    all_hits.sort(key=lambda hit: (-hit.score, hit.lot.price_nano, hit.lot.external_id))
+
+    first_result = results[0][1]
     return json_response(
         {
-            "collection": result.collection,
-            "markets": list(result.markets),
-            "count": len(result.hits),
-            "viewed": result.viewed,
-            "unique": result.unique,
-            "page_cap_hit": result.page_cap_hit,
-            "pages_visited": result.pages_visited,
-            "max_pages": result.max_pages,
-            "lots": [_scan_hit_json(hit) for hit in result.hits],
-            "saved_rule_id": saved_rule_id,
+            "collection": first_result.collection,
+            "collections": [result.collection for _opts, result in results],
+            "requested_collections": [options.collection for options in options_list],
+            "failed_collections": failed_collections,
+            "partial": bool(failed_collections),
+            "notes": notes,
+            "markets": list(first_result.markets),
+            "count": len(all_hits),
+            "viewed": sum(int(result.viewed) for _opts, result in results),
+            "unique": sum(int(result.unique) for _opts, result in results),
+            "page_cap_hit": any(bool(result.page_cap_hit) for _opts, result in results),
+            "pages_visited": sum(int(result.pages_visited) for _opts, result in results),
+            "max_pages": first_result.max_pages,
+            "lots": [_scan_hit_json(hit) for hit in all_hits],
+            "saved_rule_id": saved_rule_ids[0] if saved_rule_ids else None,
+            "saved_rule_ids": saved_rule_ids,
             "limitations": list(SCAN_LIMITATIONS),
             "disclaimer": SCAN_DISCLAIMER,
             "scope": SCOPE_NOTE,

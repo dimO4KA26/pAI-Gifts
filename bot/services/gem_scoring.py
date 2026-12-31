@@ -486,15 +486,38 @@ class GemScore:
     monochrome: bool = False
     monochrome_fallback: bool = False
     monochrome_distance: Optional[int] = None
+    curated_monochrome: bool = False
+    curated_seen_count: int = 0
     model_floor_nano: Optional[int] = None
     backdrop_floor_nano: Optional[int] = None
     model_floor_discount_percent: Optional[Decimal] = None
     backdrop_floor_discount_percent: Optional[Decimal] = None
 
     @property
+    def is_curated_monochrome(self) -> bool:
+        """Попала ли пара в каталог @gifts_monochrome."""
+        return self.curated_monochrome
+
+    @property
+    def monochrome_source(self) -> Optional[str]:
+        """Источник совпадения монохрома: канал, цвет иконки или fallback."""
+        if self.curated_monochrome:
+            return "curated_monochrome"
+        if self.monochrome:
+            return "color_match"
+        if self.monochrome_fallback:
+            return "fallback"
+        return None
+
+    @property
     def is_monochrome_any(self) -> bool:
-        """Строгий монохром или честный fallback по тёмному/нейтральному фону."""
-        return self.monochrome or self.monochrome_fallback
+        """Каталог @gifts_monochrome, строгий монохром или честный fallback.
+
+        Каталог считается полноценным совпадением: пара отобрана вручную в
+        канале. Цвет иконки — приближённая проверка; fallback — честный
+        кандидат по тёмному/нейтральному фону.
+        """
+        return self.curated_monochrome or self.monochrome or self.monochrome_fallback
 
 
 def _attr_rarity(attr: Optional[Attribute]) -> Optional[int]:
@@ -511,6 +534,7 @@ def score_lot(
     model_info: Optional[Attribute] = None,
     backdrop_info: Optional[Attribute] = None,
     model_rgb: object = None,
+    monochrome_combo: object = None,
 ) -> GemScore:
     """Оценить лот: причины находки и сортировочный score.
 
@@ -519,6 +543,9 @@ def score_lot(
     ``model_rgb`` — уже посчитанный доминирующий цвет модели (или None,
     если картинку посчитать не удалось — тогда работает fallback монохрома
     по тёмному/нейтральному фону, помеченный в причинах честно).
+    ``monochrome_combo`` — запись каталога @gifts_monochrome (любой объект
+    с ``seen_count``) или None: если пара (коллекция, модель, фон) есть в
+    каталоге, лот монохромный независимо от цвета иконки.
     """
     reasons: list[str] = []
 
@@ -551,11 +578,24 @@ def score_lot(
     if neutral:
         reasons.append("нейтральный фон")
 
+    curated = monochrome_combo is not None
+    curated_seen = 0
+    if curated:
+        seen_value = getattr(monochrome_combo, "seen_count", None)
+        if isinstance(seen_value, bool) or not isinstance(seen_value, int):
+            seen_value = 0
+        curated_seen = max(0, seen_value)
+
     distance = closest_backdrop_distance(model_rgb, backdrop_attr)
     monochrome = distance is not None and distance <= DEFAULT_MONOCHROME_DISTANCE
     fallback = False
-    if monochrome:
-        reasons.append("монохром: цвет модели близок к фону")
+    if curated:
+        reasons.append(
+            "монохром: пара из каталога @gifts_monochrome"
+            + (f" (встречалась {curated_seen} раз)" if curated_seen else "")
+        )
+    elif monochrome:
+        reasons.append("монохром: цвет модели близок к фону (по иконке)")
     elif distance is None and (dark or neutral):
         # Цвет модели не проверен (нет Pillow/картинки/RGB модели), но фон
         # тёмный/нейтральный: честно помечаем как кандидата, а не монохром.
@@ -580,7 +620,9 @@ def score_lot(
         score += 25
     if rare_backdrop:
         score += 15
-    if monochrome:
+    if curated:
+        score += 35
+    elif monochrome:
         score += 30
     elif fallback:
         score += 10
@@ -607,6 +649,8 @@ def score_lot(
         monochrome=monochrome,
         monochrome_fallback=fallback,
         monochrome_distance=distance,
+        curated_monochrome=curated,
+        curated_seen_count=curated_seen,
         model_floor_nano=model_floor,
         backdrop_floor_nano=backdrop_floor,
         model_floor_discount_percent=model_discount,

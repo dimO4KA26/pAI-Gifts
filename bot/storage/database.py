@@ -56,6 +56,25 @@ _MAX_DIFF_PERCENT = Decimal("99")
 # проверяем заранее и возвращаем понятную ошибку.
 SQLITE_MAX_INT = 9_223_372_036_854_775_807
 
+# Типографские апострофы, которые канал @gifts_monochrome ставит в названия
+# (например, «Khabib’s Papakha»), приводятся к обычному '... Тогда ключ пары
+# совпадает с названием из Thermos («Khabib's Papakha»).
+_TYPOGRAPHIC_APOSTROPHES = str.maketrans({"’": "'", "‘": "'", "`": "'", "´": "'"})
+
+
+def normalize_monochrome_key(value: Optional[str]) -> Optional[str]:
+    """Нормализованный ключ пары монохрома: ', сжатые пробелы, без регистра.
+
+    None/пусто -> None: неизвестная модель или фон остаются отдельным
+    значением, а не «пустой строкой» (пустой ключ не должен совпадать сам
+    с собой у всех лотов без модели).
+    """
+    if value is None:
+        return None
+    text = str(value).translate(_TYPOGRAPHIC_APOSTROPHES)
+    text = " ".join(text.split()).casefold()
+    return text or None
+
 
 class TooManyFiltersError(ValueError):
     """Попытка сохранить фильтр сверх лимита MAX_FILTERS."""
@@ -114,6 +133,42 @@ class SavedScanRule:
         if self.min_discount_model_pct is None:
             return None
         return _percent_to_storage_text(self.min_discount_model_pct)
+
+
+@dataclass(frozen=True)
+class MonochromeCombo:
+    """Пара монохрома из канала @gifts_monochrome (строка monochrome_combos).
+
+    Ключ — нормализованная тройка (collection_key, model_key, backdrop_key);
+    отображаемые названия хранятся как в канале (для показа человеку).
+    ``seen_count`` — сколько раз пара встречалась в постах; ``last_post_id`` —
+    последний пост с этой парой. Цен здесь нет намеренно: в канале они в
+    GRAM, а настоящие цены берутся из Thermos.
+    """
+
+    collection: str
+    model: Optional[str]
+    backdrop: Optional[str]
+    collection_key: str
+    model_key: Optional[str]
+    backdrop_key: Optional[str]
+    source_channel: str
+    seen_count: int
+    last_post_id: Optional[int]
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class MonochromeSyncState:
+    """Курсор последней синхронизации каталога @gifts_monochrome.
+
+    newest_post_id — самый свежий просмотренный пост (начало истории),
+    oldest_post_id — самый старый (куда дошли в глубь). Пока обхода не было,
+    оба None: тогда следующий запуск идёт от свежих постов в глубь истории.
+    """
+
+    newest_post_id: Optional[int] = None
+    oldest_post_id: Optional[int] = None
 
 
 def _now_text() -> str:
@@ -274,6 +329,36 @@ CREATE TABLE IF NOT EXISTS scan_rules (
 )
 """
 
+# Каталог монохром-комбинаций из открытого канала @gifts_monochrome.
+# Ключ уникален и нормализован (', сжатые пробелы, без регистра), поэтому
+# «Khabib’s Papakha» из канала совпадает с «Khabib's Papakha» из Thermos.
+# Цен в таблице нет: канал часто пишет GRAM, а не TON.
+_CREATE_MONOCHROME_COMBOS_SQL = """
+CREATE TABLE IF NOT EXISTS monochrome_combos (
+    collection_key TEXT NOT NULL,
+    model_key TEXT NOT NULL,
+    backdrop_key TEXT NOT NULL,
+    collection TEXT NOT NULL,
+    model TEXT,
+    backdrop TEXT,
+    source_channel TEXT NOT NULL,
+    seen_count INTEGER NOT NULL DEFAULT 1,
+    last_post_id INTEGER,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (collection_key, model_key, backdrop_key)
+)
+"""
+
+# Курсор последней синхронизации каталога: одна строка (id = 1).
+_CREATE_MONOCHROME_SYNC_SQL = """
+CREATE TABLE IF NOT EXISTS monochrome_sync_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    newest_post_id INTEGER,
+    oldest_post_id INTEGER,
+    updated_at TEXT NOT NULL
+)
+"""
+
 _CREATE_SENT_SQL = """
 CREATE TABLE IF NOT EXISTS sent_notifications (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -317,6 +402,8 @@ class FilterStorage:
                 self._connection.execute(_CREATE_SENT_SQL)
                 self._connection.execute(_CREATE_MODEL_COLORS_SQL)
                 self._connection.execute(_CREATE_SCAN_RULES_SQL)
+                self._connection.execute(_CREATE_MONOCHROME_COMBOS_SQL)
+                self._connection.execute(_CREATE_MONOCHROME_SYNC_SQL)
                 columns = {
                     row["name"]
                     for row in self._connection.execute("PRAGMA table_info(filters)")
@@ -895,7 +982,194 @@ class FilterStorage:
                     "UPDATE scan_rules SET initialized = 1 WHERE id = ?", (clean_id,)
                 )
 
+    # -- каталог монохрома @gifts_monochrome -------------------------------------------
+
+    def upsert_monochrome_combo(
+        self,
+        collection: str,
+        model: Optional[str],
+        backdrop: Optional[str],
+        *,
+        source_channel: str = "@gifts_monochrome",
+        post_id: Optional[int] = None,
+    ) -> bool:
+        """Добавить пару в каталог или обновить существующую (seen_count += 1).
+
+        Возвращает True, если пара новая, False — если уже была. Ключ —
+        нормализованная тройка; неизвестная модель/фон становятся пустым
+        ключом (''), а отображаемое название — None. Цены не хранятся.
+        """
+        if not isinstance(collection, str) or not collection.strip():
+            raise ValueError("коллекция монохром-пары обязательна")
+        clean_collection = " ".join(collection.split())
+        clean_model = (
+            " ".join(str(model).split()) if model is not None else None
+        )
+        clean_backdrop = (
+            " ".join(str(backdrop).split()) if backdrop is not None else None
+        )
+        collection_key = normalize_monochrome_key(clean_collection) or ""
+        model_key = normalize_monochrome_key(clean_model) or ""
+        backdrop_key = normalize_monochrome_key(clean_backdrop) or ""
+        clean_source = (
+            source_channel.strip() if isinstance(source_channel, str) else ""
+        ) or "@gifts_monochrome"
+        clean_post_id = (
+            None
+            if post_id is None
+            else _validate_sqlite_integer(post_id, "last_post_id")
+        )
+        updated_at = _now_text()
+        with self._lock:
+            connection = self._ensure_open()
+            with connection:
+                existing = connection.execute(
+                    "SELECT seen_count FROM monochrome_combos"
+                    " WHERE collection_key = ? AND model_key = ? AND backdrop_key = ?",
+                    (collection_key, model_key, backdrop_key),
+                ).fetchone()
+                if existing is None:
+                    connection.execute(
+                        "INSERT INTO monochrome_combos"
+                        " (collection_key, model_key, backdrop_key, collection, model,"
+                        "  backdrop, source_channel, seen_count, last_post_id, updated_at)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+                        (
+                            collection_key,
+                            model_key,
+                            backdrop_key,
+                            clean_collection,
+                            clean_model,
+                            clean_backdrop,
+                            clean_source,
+                            clean_post_id,
+                            updated_at,
+                        ),
+                    )
+                    return True
+                connection.execute(
+                    "UPDATE monochrome_combos SET collection = ?, model = ?,"
+                    " backdrop = ?, source_channel = ?, seen_count = seen_count + 1,"
+                    " last_post_id = ?, updated_at = ?"
+                    " WHERE collection_key = ? AND model_key = ? AND backdrop_key = ?",
+                    (
+                        clean_collection,
+                        clean_model,
+                        clean_backdrop,
+                        clean_source,
+                        clean_post_id,
+                        updated_at,
+                        collection_key,
+                        model_key,
+                        backdrop_key,
+                    ),
+                )
+                return False
+
+    def find_monochrome_combo(
+        self,
+        *,
+        collection_key: Optional[str],
+        model_key: Optional[str],
+        backdrop_key: Optional[str],
+    ) -> Optional[MonochromeCombo]:
+        """Найти пару по нормализованному ключу или None."""
+        if collection_key is None:
+            return None
+        with self._lock:
+            connection = self._ensure_open()
+            row = connection.execute(
+                "SELECT * FROM monochrome_combos"
+                " WHERE collection_key = ? AND model_key = ? AND backdrop_key = ?",
+                (
+                    normalize_monochrome_key(collection_key) or "",
+                    normalize_monochrome_key(model_key) or "",
+                    normalize_monochrome_key(backdrop_key) or "",
+                ),
+            ).fetchone()
+        return self._row_to_monochrome_combo(row) if row is not None else None
+
+    def count_monochrome_combos(self) -> int:
+        """Сколько пар лежит в каталоге @gifts_monochrome."""
+        with self._lock:
+            connection = self._ensure_open()
+            row = connection.execute(
+                "SELECT COUNT(*) AS n FROM monochrome_combos"
+            ).fetchone()
+        return int(row["n"])
+
+    def get_monochrome_sync_state(self) -> MonochromeSyncState:
+        """Курсор последней синхронизации (None, если обхода ещё не было)."""
+        with self._lock:
+            connection = self._ensure_open()
+            row = connection.execute(
+                "SELECT newest_post_id, oldest_post_id FROM monochrome_sync_state"
+                " WHERE id = 1"
+            ).fetchone()
+        if row is None:
+            return MonochromeSyncState(newest_post_id=None, oldest_post_id=None)
+        return MonochromeSyncState(
+            newest_post_id=(
+                int(row["newest_post_id"])
+                if row["newest_post_id"] is not None
+                else None
+            ),
+            oldest_post_id=(
+                int(row["oldest_post_id"])
+                if row["oldest_post_id"] is not None
+                else None
+            ),
+        )
+
+    def set_monochrome_sync_state(
+        self,
+        *,
+        newest_post_id: Optional[int] = None,
+        oldest_post_id: Optional[int] = None,
+    ) -> None:
+        """Обновить курсор синхронизации (одна строка id = 1)."""
+        clean_newest = (
+            None
+            if newest_post_id is None
+            else _validate_sqlite_integer(newest_post_id, "newest_post_id")
+        )
+        clean_oldest = (
+            None
+            if oldest_post_id is None
+            else _validate_sqlite_integer(oldest_post_id, "oldest_post_id")
+        )
+        updated_at = _now_text()
+        with self._lock:
+            connection = self._ensure_open()
+            with connection:
+                connection.execute(
+                    "INSERT INTO monochrome_sync_state (id, newest_post_id, oldest_post_id, updated_at)"
+                    " VALUES (1, ?, ?, ?)"
+                    " ON CONFLICT(id) DO UPDATE SET"
+                    " newest_post_id = excluded.newest_post_id,"
+                    " oldest_post_id = excluded.oldest_post_id,"
+                    " updated_at = excluded.updated_at",
+                    (clean_newest, clean_oldest, updated_at),
+                )
+
     # -- helpers -------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_monochrome_combo(row: sqlite3.Row) -> MonochromeCombo:
+        return MonochromeCombo(
+            collection=row["collection"],
+            model=row["model"],
+            backdrop=row["backdrop"],
+            collection_key=row["collection_key"],
+            model_key=row["model_key"],
+            backdrop_key=row["backdrop_key"],
+            source_channel=row["source_channel"],
+            seen_count=int(row["seen_count"]),
+            last_post_id=(
+                int(row["last_post_id"]) if row["last_post_id"] is not None else None
+            ),
+            updated_at=row["updated_at"],
+        )
 
     @staticmethod
     def _row_to_scan_rule(row: sqlite3.Row) -> SavedScanRule:

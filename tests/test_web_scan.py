@@ -60,7 +60,9 @@ def scan_source():
 
 def make_app(tmp_path: Path, source):
     storage, gift, filters, notifications = build_services(tmp_path, source)
-    scanner = ScannerService(source, storage, image_fetcher=lambda url: None)
+    scanner = ScannerService(
+        source, storage, image_fetcher=lambda url: None, monochrome_catalog=storage
+    )
     config = WebConfig(
         host="127.0.0.1", port=0, bot_token=BOT_TOKEN, owner_id=OWNER_ID,
         webapp_dir=ROOT / "webapp",
@@ -194,6 +196,179 @@ def test_scan_unknown_collection_is_404(tmp_path):
             "/api/scan", json={"collection": "No Such Collection"}, headers=fresh_headers()
         )
         assert response.status == 404
+        return True
+
+    assert with_client(tmp_path, scan_source(), scenario)
+
+
+# -- несколько коллекций в одном скане -------------------------------------------
+
+
+class MultiCollectionSource(FakeGiftSource):
+    """Фейк с отдельными результатами поиска по каждой коллекции."""
+
+    def __init__(self, results_by_collection):
+        super().__init__(
+            collections=[Collection(name=name) for name in results_by_collection],
+            attributes={
+                name: CollectionAttributes(
+                    name=name,
+                    models=[Attribute(name="RareRed", rarity_per_mille=5, floor_nano=10 * TON)],
+                    backdrops=[],
+                    symbols=[],
+                )
+                for name in results_by_collection
+            },
+        )
+        self._results_by_collection = results_by_collection
+
+    def search_lots(self, filters):
+        self.search_calls.append(filters)
+        items = self._results_by_collection.get(filters.collection or "", [])
+        return SearchResult(items=list(items), count=len(items), page=filters.page, pages=1)
+
+
+def multi_source() -> MultiCollectionSource:
+    return MultiCollectionSource(
+        {
+            "Xmas Stocking": [
+                make_lot(
+                    marketplace="PORTALS", external_id="xmas-rare", price_nano=5 * TON,
+                    collection="Xmas Stocking", model="RareRed", number=777,
+                )
+            ],
+            "Second Gifts": [
+                make_lot(
+                    marketplace="PORTALS", external_id="second-rare", price_nano=6 * TON,
+                    collection="Second Gifts", model="RareRed", number=778,
+                )
+            ],
+        }
+    )
+
+
+def test_scan_multiple_collections_success(tmp_path):
+    async def scenario(client, _storage):
+        response = await client.post(
+            "/api/scan",
+            json={"collections": ["Xmas Stocking", "Second Gifts"]},
+            headers=fresh_headers(),
+        )
+        assert response.status == 200
+        data = await response.json()
+        assert data["collections"] == ["Xmas Stocking", "Second Gifts"]
+        assert data["requested_collections"] == ["Xmas Stocking", "Second Gifts"]
+        assert data["partial"] is False
+        assert data["failed_collections"] == []
+        assert data["notes"] == []
+        assert data["count"] == 2
+        assert {lot["external_id"] for lot in data["lots"]} == {"xmas-rare", "second-rare"}
+        assert data["viewed"] == 2
+        return True
+
+    assert with_client(tmp_path, multi_source(), scenario)
+
+
+def test_scan_collections_single_item_and_duplicates(tmp_path):
+    async def scenario(client, _storage):
+        one = await client.post(
+            "/api/scan", json={"collections": ["Xmas Stocking"]}, headers=fresh_headers()
+        )
+        assert one.status == 200
+        assert (await one.json())["collection"] == "Xmas Stocking"
+
+        dupes = await client.post(
+            "/api/scan",
+            json={"collections": ["Xmas Stocking", " xmas  stocking "]},
+            headers=fresh_headers(),
+        )
+        assert dupes.status == 200
+        data = await dupes.json()
+        assert data["collections"] == ["Xmas Stocking"]  # дубли схлопнуты
+        return True
+
+    assert with_client(tmp_path, multi_source(), scenario)
+
+
+def test_scan_multiple_collections_validation(tmp_path):
+    source = multi_source()
+
+    async def scenario(client, _storage):
+        cases = [
+            {"collections": []},
+            {"collections": ["Xmas Stocking"] * 11},
+            {"collections": ["Xmas Stocking", 5]},
+            {"collections": ["Xmas Stocking", True]},
+            {"collections": ["Xmas Stocking; монохром"]},
+            {"collections": ["Bad\nName"]},
+            {"collections": ["   "]},
+            {"collections": "Xmas Stocking"},
+            {"collections": [None]},
+        ]
+        for body in cases:
+            response = await client.post("/api/scan", json=body, headers=fresh_headers())
+            assert response.status == 400, body
+        return True
+
+    assert with_client(tmp_path, source, scenario)
+    assert source.search_calls == []
+
+
+def test_scan_multiple_collections_partial_failure(tmp_path):
+    async def scenario(client, _storage):
+        response = await client.post(
+            "/api/scan",
+            json={"collections": ["Xmas Stocking", "No Such Collection"]},
+            headers=fresh_headers(),
+        )
+        assert response.status == 200
+        data = await response.json()
+        assert data["partial"] is True
+        assert data["failed_collections"] == ["No Such Collection"]
+        assert data["collections"] == ["Xmas Stocking"]
+        assert data["count"] == 1
+        assert data["lots"][0]["external_id"] == "xmas-rare"
+        joined_notes = " ".join(data["notes"])
+        assert "Не удалось просканировать коллекцию" in joined_notes
+        assert "Показаны результаты по остальным" in joined_notes
+        assert "«limitations»" not in joined_notes  # сырой traceback не утекает
+        return True
+
+    assert with_client(tmp_path, multi_source(), scenario)
+
+
+def test_scan_multiple_collections_all_fail_is_error(tmp_path):
+    async def scenario(client, _storage):
+        response = await client.post(
+            "/api/scan",
+            json={"collections": ["Nope One", "Nope Two"]},
+            headers=fresh_headers(),
+        )
+        assert response.status == 404
+        return True
+
+    assert with_client(tmp_path, multi_source(), scenario)
+
+
+def test_scan_curated_monochrome_fields(tmp_path):
+    async def scenario(client, storage):
+        storage.upsert_monochrome_combo("Xmas Stocking", "RareRed", None, post_id=10)
+        storage.upsert_monochrome_combo("Xmas Stocking", "RareRed", None, post_id=11)
+        response = await client.post(
+            "/api/scan",
+            json={"collection": "Xmas Stocking", "require_monochrome": True},
+            headers=fresh_headers(),
+        )
+        assert response.status == 200
+        data = await response.json()
+        hit = data["lots"][0]
+        assert hit["curated_monochrome"] is True
+        assert hit["monochrome_source"] == "curated_monochrome"
+        assert hit["curated_seen_count"] == 2
+        assert hit["monochrome_combo"]["source_channel"] == "@gifts_monochrome"
+        assert hit["monochrome_combo"]["seen_count"] == 2
+        assert any("@gifts_monochrome" in reason for reason in hit["reasons"])
+        assert any("GRAM" in line for line in data["limitations"])
         return True
 
     assert with_client(tmp_path, scan_source(), scenario)

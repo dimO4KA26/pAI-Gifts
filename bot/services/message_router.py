@@ -24,6 +24,8 @@ from bot.services.texts import (
     FILTERS_UNAVAILABLE_TEXT,
     MINI_APP_DISABLED_TEXT,
     MINI_APP_OPEN_TEXT,
+    MONOCHROME_UNAVAILABLE_TEXT,
+    MONOCHROME_USAGE_TEXT,
     NOTIFICATIONS_UNAVAILABLE_TEXT,
     NOTIFICATIONS_STATUS_UNAVAILABLE_TEXT,
     HELP_TEXT,
@@ -63,6 +65,7 @@ class MessageRouter:
         notification_service: Optional[NotificationService] = None,
         mini_app_url: Optional[str] = None,
         scanner_service=None,
+        monochrome_syncer=None,
     ) -> None:
         self._access = access
         # Адрес Mini App: принимается только https:// (проверка здесь и в main.py).
@@ -80,6 +83,8 @@ class MessageRouter:
         # Необязателен ради обратной совместимости: без него /scan отвечает
         # честным «недоступен», остальные команды работают как раньше.
         self._scanner = scanner_service
+        # Необязателен: без него /monochrome отвечает «недоступен».
+        self._monochrome = monochrome_syncer
 
     def handle_message(self, text: Optional[str], user_id: int) -> str:
         """Готовый текст ответа на сообщение (обратная совместимость).
@@ -134,6 +139,10 @@ class MessageRouter:
             if self._scanner is None:
                 return Reply(text=truncate_for_telegram(SCAN_UNAVAILABLE_TEXT))
             return self._with_buttons(self._scanner.scan_reply(args))
+        if command == "monochrome":
+            if self._monochrome is None:
+                return Reply(text=truncate_for_telegram(MONOCHROME_UNAVAILABLE_TEXT))
+            return Reply(text=truncate_for_telegram(self._monochrome_reply(args)))
         if command in ("pause", "resume", "status", "test"):
             if self._notifications is None:
                 unavailable = (
@@ -189,6 +198,48 @@ class MessageRouter:
                 )
             return Reply(text=truncate_for_telegram(text))
         return Reply(text=UNKNOWN_COMMAND_TEXT)
+
+    def _monochrome_reply(self, args: str) -> str:
+        """Ответ на /monochrome: догрузка каталога @gifts_monochrome.
+
+        Жёсткий лимит страниц — в самой команде (TELEGRAM_COMMAND_MAX_PAGES),
+        а не только в настройках: случайный обход истории канала недопустим.
+        """
+        from bot.services.monochrome_catalog import TELEGRAM_COMMAND_MAX_PAGES
+
+        raw = (args or "").strip()
+        pages = TELEGRAM_COMMAND_MAX_PAGES
+        if raw:
+            if not (raw.isascii() and raw.isdigit()):
+                return MONOCHROME_USAGE_TEXT
+            pages = int(raw)
+            if not 1 <= pages <= TELEGRAM_COMMAND_MAX_PAGES:
+                return (
+                    f"За один раз можно догрузить от 1 до "
+                    f"{TELEGRAM_COMMAND_MAX_PAGES} страниц. {MONOCHROME_USAGE_TEXT}"
+                )
+        try:
+            syncer = self._monochrome
+            assert syncer is not None
+            summary = syncer.sync(pages)
+        except Exception as error:  # noqa: BLE001 — наружу не уходит traceback
+            return (
+                "Не удалось догрузить канал @gifts_monochrome: "
+                f"{type(error).__name__}. Проверьте интернет и попробуйте ещё раз."
+            )
+        added = f"новых пар: {summary.combos_added}"
+        updated = f", обновлено: {summary.combos_updated}"
+        last = (
+            f", последний пост: {summary.oldest_post_id}"
+            if summary.oldest_post_id is not None
+            else ""
+        )
+        return (
+            "Каталог @gifts_monochrome догружен: "
+            f"страниц {summary.pages}, постов {summary.posts_seen}, "
+            f"{added}{updated}{last}. "
+            "Цены канала (GRAM) не сохранялись: цены и floor берутся из Thermos."
+        )
 
     @staticmethod
     def _with_buttons(service_reply: Reply) -> Reply:
