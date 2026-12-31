@@ -210,7 +210,7 @@ class MessageRouter:
         raw = (args or "").strip()
         pages = TELEGRAM_COMMAND_MAX_PAGES
         if raw:
-            if not raw.isdigit():
+            if not (raw.isascii() and raw.isdigit()):
                 return MONOCHROME_USAGE_TEXT
             pages = int(raw)
             if not 1 <= pages <= TELEGRAM_COMMAND_MAX_PAGES:

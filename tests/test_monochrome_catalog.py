@@ -95,6 +95,62 @@ def test_sample_page_parses_ids_pagination_and_combos():
     assert all("GRAM" not in " ".join(str(x) for x in combo) for combo in page.combos)
 
 
+def test_live_relative_pagination_prev_data_before_and_canonical(tmp_path):
+    """Живой формат t.me: rel=prev/data-before относительные, canonical — вперёд."""
+    head = (
+        '<link rel="canonical" href="/s/gifts_monochrome?before=90687">'
+        '<link rel="prev" href="/s/gifts_monochrome?before=90667">'
+    )
+    posts = "".join(
+        make_post(
+            post_id,
+            title="Ice Cream",
+            slug="IceCream",
+            model="Ice Craft",
+            backdrop="Seal Brown",
+        )
+        for post_id in (90683, 90682, 90681, 90680)
+    )
+    more = (
+        '<a href="/s/gifts_monochrome?before=90667" '
+        'class="tme_messages_more js-messages_more" data-before="90667">Ещё</a>'
+    )
+    first_page = f"<html><head>{head}</head><body>{posts}{more}</body></html>".encode()
+    parsed = parse_channel_page(first_page.decode("utf-8"))
+    assert parsed.post_ids == (90683, 90682, 90681, 90680)
+    assert parsed.next_before == 90667  # не canonical 90687 и не максимум кандидатов
+
+    second_page = make_page(
+        make_post(
+            90666,
+            title="Candy Cane",
+            slug="CandyCane",
+            model="Amber Glitter",
+            backdrop="Coral Red",
+        )
+    )
+    calls: list[tuple[str, int | None]] = []
+
+    def fetcher(url: str, before: int | None = None):
+        calls.append((url, before))
+        return first_page if before is None else second_page
+
+    storage = FilterStorage(tmp_path / "bot.db")
+    try:
+        syncer = MonochromeSyncer(
+            storage,
+            fetcher=fetcher,
+            page_delay_seconds=0,
+            sleep=lambda _: None,
+            max_pages=2,
+        )
+        summary = syncer.sync(max_pages=2)
+        assert summary.pages == 2
+        assert calls == [(CHANNEL_URL, None), (CHANNEL_URL, 90667)]
+    finally:
+        storage.close()
+
+
 def test_parse_post_typographic_apostrophe_matches_straight():
     fragment = make_post(
         42,
@@ -155,7 +211,7 @@ def test_parse_broken_html_does_not_raise():
     "url",
     [
         "https://t.me/s/gifts_monochrome",
-        "https://t.me/s/gifts_monochrome?before=90679",
+        "https://t.me/s/gifts_monochrome?before=90667",
         "https://t.me:443/s/gifts_monochrome?before=1",
     ],
 )
@@ -172,6 +228,14 @@ def test_allowed_channel_urls(url):
         "https://sub.t.me/s/gifts_monochrome",
         "https://t.me/gifts_monochrome/90683",
         "https://t.me/s/other_channel",
+        "https://t.me/s/gifts_monochrome/extra",
+        "https://t.me/s/gifts_monochrome?before=abc",
+        "https://t.me/s/gifts_monochrome?before=-1",
+        "https://t.me/s/gifts_monochrome?before=0",
+        "https://t.me/s/gifts_monochrome?foo=bar",
+        "https://t.me/s/gifts_monochrome?before=1&before=2",
+        "https://t.me/s/gifts_monochrome?before=²",
+        "https://t.me/s/gifts_monochrome?before=90667#frag",
         "https://user:pass@t.me/s/gifts_monochrome",
         "https://t.me:8443/s/gifts_monochrome",
         "https://t.me/s/gifts_monochrome\nhttps://evil.example/",
@@ -311,6 +375,79 @@ def test_syncer_pagination_cursor_and_incremental(tmp_path):
         assert again.stopped_reason == "caught_up"
         combo = find_monochrome_combo(storage, "Ice Cream", "Ice Craft", "Seal Brown")
         assert combo is not None and combo.seen_count == 1
+    finally:
+        storage.close()
+
+
+def test_syncer_backfill_continues_from_oldest_cursor(tmp_path):
+    """backfill=True: после 100..81 продолжать с before=81 до 80..61."""
+    first_posts = []
+    for post_id in range(100, 80, -1):
+        if post_id == 100:
+            first_posts.append(
+                make_post(
+                    post_id, title="Ice Cream", slug="IceCream",
+                    model="Ice Craft", backdrop="Seal Brown",
+                )
+            )
+        else:
+            first_posts.append(
+                make_post(
+                    post_id, title="Candy Cane", slug="CandyCane",
+                    model="Amber Glitter", backdrop="Coral Red",
+                )
+            )
+    first_page = make_page(*first_posts, before=81)
+    second_page = make_page(
+        *(
+            make_post(
+                post_id, title="Candy Cane", slug="CandyCane",
+                model="Amber Glitter", backdrop="Coral Red",
+            )
+            for post_id in range(80, 60, -1)
+        )
+    )
+    pages = {None: first_page, 81: second_page}
+    calls: list[tuple[str, int | None]] = []
+
+    def fetcher(url: str, before: int | None = None):
+        calls.append((url, before))
+        return pages.get(before)
+
+    storage = FilterStorage(tmp_path / "bot.db")
+    try:
+        syncer = MonochromeSyncer(
+            storage,
+            fetcher=fetcher,
+            page_delay_seconds=0,
+            sleep=lambda _: None,
+            max_pages=20,
+        )
+        first = syncer.sync(1)  # только страница 100..81
+        assert first.pages == 1
+        state = storage.get_monochrome_sync_state()
+        assert (state.newest_post_id, state.oldest_post_id) == (100, 81)
+        only_first = find_monochrome_combo(storage, "Ice Cream", "Ice Craft", "Seal Brown")
+        assert only_first is not None and only_first.seen_count == 1
+
+        calls.clear()
+        second = syncer.sync(backfill=True)
+        assert second.pages == 1
+        assert second.combos_added == 0
+        assert second.combos_updated == 20
+        assert calls == [(CHANNEL_URL, 81)]
+        state = storage.get_monochrome_sync_state()
+        assert (state.newest_post_id, state.oldest_post_id) == (100, 61)
+
+        # Уже виденная первая страница повторно не пересчитывалась...
+        only_first = find_monochrome_combo(storage, "Ice Cream", "Ice Craft", "Seal Brown")
+        assert only_first is not None and only_first.seen_count == 1
+        # ...а вторая пара честно выросла только на новых постах 80..61 (19 + 20).
+        repeated = find_monochrome_combo(storage, "Candy Cane", "Amber Glitter", "Coral Red")
+        assert repeated is not None and repeated.seen_count == 39
+
+        with pytest.raises(ValueError):
+            syncer.sync(backfill="yes")  # type: ignore[arg-type]
     finally:
         storage.close()
 
@@ -496,6 +633,10 @@ def test_monochrome_command_owner_and_limits():
     assert "от 1 до 3" in too_many.text
     assert syncer.calls == 1  # жёсткий лимит: синхронизатор даже не звали
 
+    unicode_pages = router.handle_message_reply("/monochrome ²", OWNER)
+    assert "Пример: /monochrome 2" in unicode_pages.text  # не ValueError из int("²")
+    assert syncer.calls == 1
+
     denied = router.handle_message_reply("/monochrome 1", OWNER + 1)
     assert syncer.calls == 1
     assert "приватный бот" in denied.text
@@ -514,7 +655,9 @@ def test_cli_validation_and_fake_sync(tmp_path, monkeypatch):
             captured.update(kwargs)
             captured["storage"] = storage
 
-        def sync(self):
+        def sync(self, *args, **kwargs):
+            captured["sync_args"] = args
+            captured["sync_kwargs"] = kwargs
             return SyncSummary(
                 pages=2,
                 posts_seen=5,
@@ -532,4 +675,8 @@ def test_cli_validation_and_fake_sync(tmp_path, monkeypatch):
     assert cli.main(["--pages", "2", "--db", str(db_path), "--delay", "0"]) == 0
     assert captured["max_pages"] == 2
     assert captured["page_delay_seconds"] == 0.0
+    assert captured["sync_kwargs"] == {"backfill": False}
     assert db_path.exists()
+
+    assert cli.main(["--pages", "2", "--backfill", "--db", str(db_path), "--delay", "0"]) == 0
+    assert captured["sync_kwargs"] == {"backfill": True}

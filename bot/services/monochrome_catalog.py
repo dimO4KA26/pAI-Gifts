@@ -31,7 +31,7 @@ import time
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Callable, Optional, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from bot.storage.database import (
     DEFAULT_DB_PATH,
@@ -85,10 +85,11 @@ _NFT_LINK_WITH_TITLE = re.compile(
     r"<a\b[^>]*href=[\"']https?://t\.me/nft/(?P<slug>[A-Za-z0-9_]+?)-(?P<number>\d+)(?![\w-])[^\"']*[\"'][^>]*>(?P<title>[^<]{1,160})</a>",
     re.IGNORECASE,
 )
-# Пагинация открытого превью: ?before=<id> у сообщения канала.
-_BEFORE_LINK = re.compile(
-    r"https?://t\.me/s/gifts_monochrome\?(?:[^#\"\']*&)?before=(?P<before>\d+)"
-)
+# Пагинация открытого превью на живой странице задана относительными ссылками:
+# <link rel="prev" href="/s/gifts_monochrome?before=<id>"> и кнопка
+# js-messages_more с data-before="<id>". rel="canonical" указывает вперёд
+# и как «следующая страница» не используется.
+_HTML_TAG = re.compile(r"<[^>]+>", re.DOTALL)
 _POST_ID = re.compile(r"t\.me/gifts_monochrome/(?P<id>\d+)")
 _POST_ID_ATTR = re.compile(r'data-post="gifts_monochrome/(?P<id>\d+)"')
 _MESSAGE_TEXT_CLASS = re.compile(
@@ -230,6 +231,73 @@ def parse_post(fragment: str) -> ParsedPost:
     )
 
 
+def _valid_ascii_id(value: object) -> Optional[int]:
+    """Строгий положительный id: только ASCII-цифры (Unicode-цифры вроде ² — нет)."""
+    if not isinstance(value, str) or not value.isascii() or not value.isdigit():
+        return None
+    try:
+        number = int(value)
+    except ValueError:
+        return None
+    return number if number > 0 else None
+
+
+def _tag_attr(tag: str, name: str) -> Optional[str]:
+    """Значение атрибута одного HTML-тега (сущности уже раскрыты) или None."""
+    match = re.search(
+        rf"\b{re.escape(name)}\s*=\s*(['\"])(.*?)\1", tag, re.IGNORECASE | re.DOTALL
+    )
+    if match is None:
+        return None
+    return html_module.unescape(match.group(2))
+
+
+def _before_id_from_href(href: str) -> Optional[int]:
+    """before=<id> из href «следующей страницы» или None.
+
+    Живая страница даёт относительный адрес ``/s/gifts_monochrome?before=...``;
+    полный ``https://t.me/s/gifts_monochrome?before=...`` тоже допустим. Пути,
+    хосты и параметры проверяются тем же строгим правилом, что и загрузка.
+    """
+    text = html_module.unescape(href.strip())
+    if text.startswith("//"):
+        text = "https:" + text
+    elif text.startswith("/"):
+        text = "https://t.me" + text
+    if not is_allowed_channel_url(text):
+        return None
+    pairs = parse_qsl(urlsplit(text).query, keep_blank_values=True)
+    if len(pairs) != 1 or pairs[0][0] != "before":
+        return None
+    return _valid_ascii_id(pairs[0][1])
+
+
+def _pagination_before_candidates(html_text: str) -> list[int]:
+    """Все кандидаты next_before со страницы (rel=canonical исключён).
+
+    Источники: href тегов (в живой разметке это ``<link rel="prev" ...>`` и
+    ссылка «ещё» у кнопки) и ``data-before`` кнопки ``js-messages_more``.
+    """
+    candidates: list[int] = []
+    for match in _HTML_TAG.finditer(html_text):
+        tag = match.group(0)
+        rel = (_tag_attr(tag, "rel") or "").casefold().split()
+        if "canonical" in rel:
+            # Канонический адрес указывает на более свежую страницу — не «дальше».
+            continue
+        href = _tag_attr(tag, "href")
+        if href:
+            candidate = _before_id_from_href(href)
+            if candidate is not None:
+                candidates.append(candidate)
+        classes = (_tag_attr(tag, "class") or "").split()
+        if "js-messages_more" in classes:
+            candidate = _valid_ascii_id(_tag_attr(tag, "data-before") or "")
+            if candidate is not None:
+                candidates.append(candidate)
+    return candidates
+
+
 def parse_channel_page(html_text: str) -> ParsedPage:
     """Разобрать HTML страницы ``t.me/s/gifts_monochrome``.
 
@@ -265,13 +333,17 @@ def parse_channel_page(html_text: str) -> ParsedPage:
         if parsed.combo is not None:
             combos.append(parsed.combo)
 
-    # В href значение может быть написано как &amp;before=... — ищем и так, и так.
-    next_before_match = _BEFORE_LINK.search(html_text) or _BEFORE_LINK.search(
-        html_module.unescape(html_text)
-    )
-    next_before = (
-        int(next_before_match.group("before")) if next_before_match is not None else None
-    )
+    # Кандидаты «дальше»: rel="prev", data-before у js-messages_more и прочие
+    # href на ту же страницу (rel="canonical" уже исключён). Берём минимальный
+    # валидный id, не новее самого старого поста страницы: значение вперёд
+    # (как у canonical) означало бы повтор уже виденного, а не следующую страницу.
+    candidates = _pagination_before_candidates(html_text)
+    if post_ids:
+        page_oldest = min(post_ids)
+        eligible = [candidate for candidate in candidates if candidate <= page_oldest]
+        next_before = min(eligible) if eligible else None
+    else:
+        next_before = min(candidates) if candidates else None
     return ParsedPage(
         posts=tuple(posts),
         post_ids=tuple(post_ids),
@@ -284,11 +356,13 @@ def parse_channel_page(html_text: str) -> ParsedPage:
 
 
 def is_allowed_channel_url(url: object) -> bool:
-    """Только https://t.me/s/gifts_monochrome (с query), без лишнего.
+    """Только https://t.me/s/gifts_monochrome, без лишнего вообще.
 
     Точный хост ``t.me`` (не поддомен и не ``evil-t.me``), схема https,
-    ровно префикс пути ``/s/gifts_monochrome``. Логин/пароль и нестандартный
-    порт запрещены. Это же правило применяется к каждому редиректу.
+    путь строго равен ``/s/gifts_monochrome`` (никаких ``/extra``), без
+    fragment, без логина и нестандартного порта. Query либо пуст, либо
+    содержит ровно один параметр ``before=<ASCII-цифры, >= 1>`` — дубликаты
+    и лишние ключи запрещены. Это же правило применяется к каждому редиректу.
     """
     if not isinstance(url, str):
         return False
@@ -311,10 +385,23 @@ def is_allowed_channel_url(url: object) -> bool:
         return False
     if port is not None and port != 443:
         return False
-    path = parts.path or "/"
-    if path == CHANNEL_PATH:
-        return True
-    return path.startswith(CHANNEL_PATH + "/")
+    if parts.fragment or "#" in text:
+        return False
+    if parts.path != CHANNEL_PATH:
+        return False
+    if parts.query:
+        try:
+            pairs = parse_qsl(parts.query, keep_blank_values=True)
+        except ValueError:
+            return False
+        if len(pairs) != 1:
+            return False
+        key, value = pairs[0]
+        if key != "before":
+            return False
+        if _valid_ascii_id(value) is None:
+            return False
+    return True
 
 
 def _validated_redirect_handler(
@@ -441,8 +528,9 @@ class MonochromeSyncer:
     Курсор хранится в базе: ``newest_post_id`` — самый свежий просмотренный
     пост, ``oldest_post_id`` — самый старый просмотренный. Пока курсор не
     установлен (первый запуск), синхронизатор идёт от свежих постов в глубь
-    истории и останавливается по ``max_pages``; после этого курсор запоминает
-    границу, и следующий запуск догружает только новое.
+    истории и останавливается по ``max_pages``; после этого обычный запуск
+    догружает только новое, а ``sync(backfill=True)`` отдельной явной
+    командой докачивает старую историю от oldest-курсора в глубь.
     """
 
     def __init__(
@@ -472,15 +560,22 @@ class MonochromeSyncer:
             raise ValueError("max_pages должен быть положительным целым числом")
         self._max_pages = max_pages
 
-    def sync(self, max_pages: Optional[int] = None) -> SyncSummary:
+    def sync(
+        self,
+        max_pages: Optional[int] = None,
+        *,
+        backfill: bool = False,
+    ) -> SyncSummary:
         """Один запуск: обойти не больше страниц и обновить базу.
 
         Лимит запуска — ``max_pages`` аргумента, но не выше конструкторского
-        потолка синхронизатора (меньший из двух). Первый запуск (курсора ещё
-        нет) идёт от свежих постов в глубь истории. Последующие запуски —
-        инкрементные: идут от свежих постов назад, пока не дойдут до уже
-        виденного курсора (страница, где самый старый пост не новее курсора),
-        и не пересчитывают старые пары.
+        потолка синхронизатора (меньший из двух). Без backfill первый запуск
+        (курсора ещё нет) идёт от свежих постов в глубь истории, последующие —
+        инкрементные: от свежих постов назад до уже виденного курсора, без
+        пересчёта старых пар. С ``backfill=True`` и заданным oldest-курсором
+        запуск наоборот продолжает старую историю: стартует с
+        ``before=oldest_post_id``, идёт в глубь и двигает только oldest,
+        не затирая newest.
         """
         if max_pages is None:
             pages_limit = self._max_pages
@@ -488,9 +583,12 @@ class MonochromeSyncer:
             if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1:
                 raise ValueError("max_pages должен быть положительным целым числом")
             pages_limit = min(max_pages, self._max_pages)
+        if not isinstance(backfill, bool):
+            raise ValueError("backfill должен быть логическим значением")
         state = self._storage.get_monochrome_sync_state()
         started_at = state.newest_post_id
-        incremental = started_at is not None
+        backfill_deep = bool(backfill and state.oldest_post_id is not None)
+        incremental = started_at is not None and not backfill
 
         pages = 0
         posts_seen = 0
@@ -499,7 +597,7 @@ class MonochromeSyncer:
         combos_updated = 0
         oldest = state.oldest_post_id
         newest = state.newest_post_id
-        before: Optional[int] = None
+        before: Optional[int] = state.oldest_post_id if backfill_deep else None
         reason = "max_pages"
 
         while pages < pages_limit:
@@ -522,12 +620,19 @@ class MonochromeSyncer:
             page_oldest = min(page.post_ids) if page.post_ids else None
             page_newest = max(page.post_ids) if page.post_ids else None
             if page_oldest is not None and page_newest is not None:
-                newest = (
-                    page_newest if newest is None else max(newest, page_newest)
-                )
-                oldest = (
-                    page_oldest if oldest is None else min(oldest, page_oldest)
-                )
+                if backfill_deep:
+                    # Докачка старой истории: newest не трогаем (он уже
+                    # указывает на свежие посты), двигаем только oldest вниз.
+                    oldest = (
+                        page_oldest if oldest is None else min(oldest, page_oldest)
+                    )
+                else:
+                    newest = (
+                        page_newest if newest is None else max(newest, page_newest)
+                    )
+                    oldest = (
+                        page_oldest if oldest is None else min(oldest, page_oldest)
+                    )
 
             for post in page.posts:
                 if post.combo is None:

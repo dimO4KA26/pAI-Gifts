@@ -523,3 +523,33 @@
 - Визуальная проверка подсказок/чипов на телефоне и с клавиатуры в браузере
   не выполнялась: только синтаксис Node и статичные тесты; нужна ручная
   проверка по `docs/MANUAL_CHECKLIST.md` (тап, стрелки, Enter, Escape).
+
+### Правки по живой проверке PR №15
+
+- Пагинация канала: на живой странице ссылки относительные, поэтому
+  `next_before` теперь разбирается из `rel="prev"`
+  (`/s/gifts_monochrome?before=<id>` или полный https URL) и `data-before`
+  кнопки `js-messages_more`; `rel="canonical"` игнорируется. Из нескольких
+  кандидатов выбирается минимальный валидный ASCII-id, не новее самого
+  старого поста страницы. Добавлен тест на реальный формат
+  (prev 90667 / canonical 90687 / data-before 90667, `sync(max_pages=2)` = 2 страницы).
+- Режим `--backfill`: `MonochromeSyncer.sync(..., backfill=True)` при заданном
+  oldest-курсоре стартует с `before=oldest_post_id`, идёт вглубь на `max_pages`
+  страниц и двигает только `oldest_post_id`, не затирая `newest_post_id`.
+  CLI-флаг `--backfill` добавлен в `bot/scripts/sync_monochrome.py`, README
+  дополнен примером порционной докачки старой истории. Тест проходит цикл
+  100..81 → `--backfill` с `before=81` → 80..61 без пересчёта уже виденного.
+- `is_allowed_channel_url` ужесточён: путь строго равен
+  `/s/gifts_monochrome`, fragment запрещён, query — только пустой или ровно
+  один `before=<ASCII-цифры >= 1>` через `parse_qsl(keep_blank_values=True)`
+  (дубликаты и лишние ключи отклоняются). Параметризованные тесты покрывают
+  `/extra`, `abc`, `-1`, `0`, `?foo=bar`, дубли `before`, Unicode `²`, `#frag`,
+  http и чужой хост, а также валидные адреса без query и с `before=90667`.
+- Команда `/monochrome`: перед `int(raw)` проверяются `isascii() and isdigit()`,
+  поэтому `/monochrome ²` возвращает подсказку по использованию без ValueError
+  (тест добавлен).
+- Финальные проверки после правок: `pytest tests/ -q` — **790 passed**;
+  `compileall -q bot tests`, `node --check webapp/app.js`, `bash -n start.sh`,
+  `git diff --check` — чисто. Живой доступ к `t.me` из песочницы по-прежнему
+  недоступен, поэтому живая пагинация/backfill проверены на фейковом fetcher
+  с реальным форматом относительных ссылок.

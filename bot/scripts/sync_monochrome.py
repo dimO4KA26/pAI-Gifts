@@ -11,7 +11,9 @@ gifts_monochrome). Цены из канала (часто GRAM) не сохра�
 
 Курсор последней синхронизации лежит в базе: при уже заполненном курсоре
 один запуск догружает только новые посты (первая страница), а при пустом —
-идёт от свежих постов в глубь истории на --pages страниц.
+идёт от свежих постов в глубь истории на --pages страниц. Флаг --backfill
+отдельно докачивает старую историю от самой старой уже виденной записи
+вглубь порциями по --pages страниц, не затирая курсор свежих постов.
 """
 
 from __future__ import annotations
@@ -49,8 +51,16 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_MAX_PAGES,
         help=(
-            "сколько страниц обойти, если курсор ещё не заполнен "
+            "сколько страниц обойти за один запуск "
             f"(по умолчанию {DEFAULT_MAX_PAGES})"
+        ),
+    )
+    parser.add_argument(
+        "--backfill",
+        action="store_true",
+        help=(
+            "докачать старую историю: начать с самой старой уже виденной "
+            "записи в курсоре и идти вглубь --pages страницами за запуск"
         ),
     )
     parser.add_argument(
@@ -92,7 +102,7 @@ def main(argv: list[str] | None = None) -> int:
     storage = FilterStorage(Path(args.db))
     try:
         syncer = MonochromeSyncer(storage, page_delay_seconds=args.delay, max_pages=pages)
-        summary = syncer.sync()
+        summary = syncer.sync(backfill=args.backfill)
     except (OSError, ValueError) as exc:
         print(f"Не удалось догрузить канал: {exc}")
         return 1
