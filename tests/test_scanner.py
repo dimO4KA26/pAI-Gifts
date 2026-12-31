@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -21,6 +22,7 @@ from bot.services.scanner_service import (
     SCAN_DISCLAIMER,
     ScanOptions,
     ScannerService,
+    options_from_rule,
     fetch_image_bytes,
     parse_scan_command,
     validate_image_url,
@@ -339,6 +341,96 @@ class TestParseScanCommand:
 
 
 class TestStorageScanRulesAndColors:
+    def test_scan_markets_survive_restart(self, tmp_path):
+        path = tmp_path / "bot.db"
+        source = scanner_source(default_lots())
+        with FilterStorage(path) as storage:
+            scanner = ScannerService(source, storage)
+            rule = scanner.save_scan_rule(ScanOptions(
+                collection="Xmas Stocking", markets=("MRKT", "GETGEMS"),
+                max_price_nano=7 * TON, require_rare_model=True,
+                min_discount_model_pct=Decimal("12.5"),
+            ))
+            assert rule.markets == ("GETGEMS", "MRKT")
+        with FilterStorage(path) as storage:
+            restored = storage.get_scan_rule(rule.id)
+            assert restored == rule
+            assert storage.list_scan_rules() == [rule]
+            options = options_from_rule(restored)
+            assert options.markets == ("GETGEMS", "MRKT")
+            assert options.max_price_nano == 7 * TON
+            assert options.require_rare_model is True
+            assert options.min_discount_model_pct == Decimal("12.5")
+
+    def test_legacy_scan_rules_migrate_without_losing_state(self, tmp_path):
+        path = tmp_path / "legacy.db"
+        # Real pre-PR-1 schema, not the current production CREATE statement.
+        with sqlite3.connect(path) as connection:
+            connection.execute("""
+                CREATE TABLE scan_rules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    collection TEXT NOT NULL, max_price_nano INTEGER,
+                    require_monochrome INTEGER NOT NULL DEFAULT 0,
+                    require_rare_model INTEGER NOT NULL DEFAULT 0,
+                    require_nice_number INTEGER NOT NULL DEFAULT 0,
+                    require_dark_backdrop INTEGER NOT NULL DEFAULT 0,
+                    min_discount_model_pct TEXT,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    initialized INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                )
+            """)
+            connection.execute("""
+                INSERT INTO scan_rules VALUES
+                    (17, 'Xmas Stocking', 7000000000, 1, 1, 0, 1,
+                     '12.5', 0, 1, '2026-12-30T12:00:00+00:00'),
+                    (18, 'Xmas Stocking', NULL, 0, 0, 1, 0,
+                     NULL, 1, 0, '2026-12-31T12:00:00+00:00')
+            """)
+        # Twice: the migration must be idempotent as well as additive.
+        for _ in range(2):
+            with FilterStorage(path) as storage:
+                rules = storage.list_scan_rules()
+                assert [rule.id for rule in rules] == [17, 18]
+                assert [rule.markets for rule in rules] == [("PORTALS",), ("PORTALS",)]
+                old = rules[0]
+                assert old.enabled is False and old.initialized is True
+                assert old.created_at == "2026-12-30T12:00:00+00:00"
+                assert old.max_price_nano == 7 * TON
+                assert old.require_monochrome and old.require_rare_model
+                assert old.require_dark_backdrop and not old.require_nice_number
+                assert old.min_discount_model_pct == Decimal("12.5")
+                assert rules[1].enabled is True and rules[1].initialized is False
+
+    def test_market_set_deduplication_reenables_only_matching_rule(self, tmp_path):
+        scanner, storage, _calls = make_scanner(tmp_path, scanner_source([]))
+        try:
+            first = scanner.save_scan_rule(ScanOptions(
+                collection="Xmas Stocking", markets=("MRKT", "GETGEMS"),
+            ))
+            other = scanner.save_scan_rule(ScanOptions(collection="Xmas Stocking"))
+            assert other.id != first.id
+            storage.initialize_scan_rule(first.id, [])
+            storage.set_scan_rule_enabled(first.id, False)
+            storage.set_scan_rule_enabled(other.id, False)
+            duplicate = scanner.save_scan_rule(ScanOptions(
+                collection=" xmas stocking ", markets=(" getgems ", "mrkt", "MRKT"),
+            ))
+            assert duplicate.id == first.id
+            assert duplicate.markets == ("GETGEMS", "MRKT")
+            assert duplicate.enabled and duplicate.initialized
+            assert storage.get_scan_rule(other.id).enabled is False
+            assert storage.count_scan_rules() == 2
+        finally:
+            storage.close()
+
+    @pytest.mark.parametrize("markets", [(), [], "MRKT", ("",), ("MRKT", None)])
+    def test_storage_rejects_invalid_market_lists(self, tmp_path, markets):
+        with FilterStorage(tmp_path / "bot.db") as storage:
+            with pytest.raises(ValueError):
+                storage.add_scan_rule("Xmas Stocking", markets=markets)
+            assert storage.count_scan_rules() == 0
+
     def test_model_colors_roundtrip_and_validation(self, tmp_path):
         storage = FilterStorage(tmp_path / "bot.db")
         try:
@@ -415,6 +507,36 @@ class FakeSender:
 
 
 class TestScanNotifications:
+    def test_restarted_scan_rule_uses_saved_markets_for_notifications(self, tmp_path):
+        path = tmp_path / "bot.db"
+        source = scanner_source([])
+        with FilterStorage(path) as storage:
+            ScannerService(source, storage).save_scan_rule(ScanOptions(
+                collection="Xmas Stocking", markets=("MRKT", "GETGEMS"),
+                require_dark_backdrop=True,
+            ))
+        with FilterStorage(path) as storage:
+            scanner = ScannerService(source, storage, image_fetcher=lambda url: None)
+            sender = FakeSender()
+            service = NotificationService(
+                source, storage, sender, settings=NotificationSettings(60, 10),
+                now_provider=lambda: NOW, owner_id=OWNER, scanner=scanner,
+            )
+            assert service.run_cycle() == 0
+            assert source.search_calls[-1].markets == ["GETGEMS", "MRKT"]
+            newcomer = make_lot(
+                marketplace="MRKT", external_id="new-mrkt", price_nano=4 * TON,
+                model="Common", backdrop="Onyx", number=124572,
+            )
+            source.search_result = SearchResult(items=[newcomer], count=1, page=1, pages=1)
+            source.lots[("MRKT", "new-mrkt")] = newcomer
+            assert service.run_cycle() == 1
+            assert source.search_calls[-1].markets == ["GETGEMS", "MRKT"]
+            assert len(sender.messages) == 1
+            assert "Находка на MRKT" in sender.messages[0][0]
+            assert "интересный лот на MRKT;" in sender.messages[0][0]
+            assert service.run_cycle() == 0
+
     def _service(self, tmp_path, lots, *, limit=10):
         source = scanner_source(lots)
         scanner, storage, _calls = make_scanner(tmp_path, source, fetcher=lambda url: None)

@@ -50,7 +50,7 @@ from bot.services.ton_units import ton_to_nanotons
 from bot.sources.base import GiftSource, Ordering, SearchFilters
 from bot.sources.exceptions import SourceError
 from bot.sources.models import Attribute, Lot
-from bot.storage.database import FilterStorage, SavedScanRule
+from bot.storage.database import FilterStorage, SavedScanRule, normalize_scan_markets
 
 logger = logging.getLogger(__name__)
 
@@ -60,10 +60,11 @@ SCAN_MAX_PAGES = 5
 
 DEFAULT_MARKETS: tuple[str, ...] = ("PORTALS",)
 
-SCAN_DISCLAIMER = (
-    "Потенциально интересный лот на PORTALS; цены выставления до комиссий, "
+_SCAN_DISCLAIMER_TEMPLATE = (
+    "Потенциально интересный лот на {market}; цены выставления до комиссий, "
     "история продаж не учтена, продажа дороже не гарантирована"
 )
+SCAN_DISCLAIMER = _SCAN_DISCLAIMER_TEMPLATE.format(market="PORTALS")
 
 SCAN_LIMITATIONS: tuple[str, ...] = (
     "Заявки на покупку (bid-orders) в Thermos недоступны для PORTALS — "
@@ -256,10 +257,10 @@ class ScanResult:
 
 
 def options_from_rule(rule: SavedScanRule) -> ScanOptions:
-    """Параметры скана из сохранённого правила (правила всегда по PORTALS)."""
+    """Параметры скана из сохранённого правила, включая выбранные рынки."""
     return ScanOptions(
         collection=rule.collection,
-        markets=DEFAULT_MARKETS,
+        markets=rule.markets,
         max_price_nano=rule.max_price_nano,
         require_monochrome=rule.require_monochrome,
         require_rare_model=rule.require_rare_model,
@@ -684,9 +685,11 @@ class ScannerService:
         collection = (canonical_collection or options.collection).strip()
         if not collection:
             raise ValueError("коллекция правила сканера обязательна")
+        markets = normalize_scan_markets(options.markets)
         for existing in self._storage.list_scan_rules():
             if (
                 normalize_name(existing.collection) == normalize_name(collection)
+                and existing.markets == markets
                 and existing.max_price_nano == options.max_price_nano
                 and existing.require_monochrome == options.require_monochrome
                 and existing.require_rare_model == options.require_rare_model
@@ -702,6 +705,7 @@ class ScannerService:
                 return existing
         return self._storage.add_scan_rule(
             collection,
+            markets=markets,
             max_price_nano=options.max_price_nano,
             require_monochrome=options.require_monochrome,
             require_rare_model=options.require_rare_model,
@@ -786,7 +790,7 @@ def format_scan_hit(hit: ScanHit) -> Reply:
     lot = hit.lot
     title = lot.collection + (f" #{lot.number}" if lot.number is not None else "")
     lines = [
-        "🔎 Находка на PORTALS",
+        f"🔎 Находка на {lot.marketplace}",
         f"Подарок: {title}",
         f"Модель: {attr_name(lot.model) or 'неизвестна'}",
         f"Фон: {attr_name(lot.backdrop) or 'не указан'}",
@@ -814,6 +818,6 @@ def format_scan_hit(hit: ScanHit) -> Reply:
         lines.append("Монохром: цвет иконки (приближённо)")
     lines.append("")
     lines.append("Ограничения: " + " ".join(SCAN_LIMITATIONS))
-    lines.append(f"⚠️ {SCAN_DISCLAIMER}")
+    lines.append("⚠️ " + _SCAN_DISCLAIMER_TEMPLATE.format(market=lot.marketplace))
     button = lot_button(lot)
     return Reply(text="\n".join(lines), buttons=(button,) if button else ())
