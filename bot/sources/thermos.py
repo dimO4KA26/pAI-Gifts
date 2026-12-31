@@ -47,6 +47,7 @@ from .parsing import (
     as_text,
     decode_json,
     parse_attribute,
+    parse_collection_attribute,
     parse_float_lenient,
     parse_int_lenient,
     parse_nanotons_strict,
@@ -368,6 +369,22 @@ class ThermosSource(GiftSource):
 
         lots = [self._parse_lot(it) for it in items_raw]
 
+        # Запрошенные маркеты уходят в POST /api/v1/gifts именно полем
+        # "markets" (см. _build_search_body). Но источник/кэш может прислать
+        # лишнее, поэтому дополнительно отбрасываем чужие маркеты локально:
+        # для markets=["PORTALS"] в выдаче не останется лотов других площадок.
+        requested_markets: list[str] = []
+        if filters.markets:
+            requested_markets = list(filters.markets)
+        elif filters.marketplace:
+            requested_markets = [filters.marketplace]
+        if requested_markets:
+            allowed = {name.strip().casefold() for name in requested_markets if name.strip()}
+            if allowed:
+                lots = [
+                    lot for lot in lots if lot.marketplace.strip().casefold() in allowed
+                ]
+
         # API не гарантирует строгого порядка по цене между маркетами,
         # поэтому пересортировываем локально.
         if filters.ordering is Ordering.PRICE_ASC:
@@ -555,9 +572,15 @@ class ThermosSource(GiftSource):
             )
         return CollectionAttributes(
             name=collection_name,
-            models=ThermosSource._parse_attribute_list(attributes.get("models")),
-            backdrops=ThermosSource._parse_attribute_list(attributes.get("backdrops")),
-            symbols=ThermosSource._parse_attribute_list(attributes.get("symbols")),
+            models=ThermosSource._parse_collection_attribute_list(
+                attributes.get("models")
+            ),
+            backdrops=ThermosSource._parse_collection_attribute_list(
+                attributes.get("backdrops")
+            ),
+            symbols=ThermosSource._parse_collection_attribute_list(
+                attributes.get("symbols")
+            ),
         )
 
     @staticmethod
@@ -571,6 +594,27 @@ class ThermosSource(GiftSource):
         result: list[Attribute] = []
         for item in value:
             attr = parse_attribute(item)
+            if attr is not None:
+                result.append(attr)
+        return result
+
+    @staticmethod
+    def _parse_collection_attribute_list(value: Any) -> list[Attribute]:
+        """Справочник коллекции: дополнительные поля мягко (битое — None).
+
+        Сохраняются живые поля API: rarity_per_mille, image_url (только
+        валидный https://), stats.count, stats.floor (строго целые нанотоны)
+        для моделей/символов и дополнительно RGB-цвета для фонов.
+        """
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise SourceParseError(
+                f"список атрибутов не является списком: {type(value).__name__}"
+            )
+        result: list[Attribute] = []
+        for item in value:
+            attr = parse_collection_attribute(item)
             if attr is not None:
                 result.append(attr)
         return result

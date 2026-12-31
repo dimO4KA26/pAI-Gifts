@@ -21,6 +21,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any, Optional
 
 from aiohttp import web
@@ -28,6 +29,7 @@ from aiohttp import web
 from bot.services.deal_service import DealOutcome, order_match_label
 from bot.services.filter_service import FilterService
 from bot.services.formatting import DEAL_DISCLAIMER, SEARCH_LIMIT
+from bot.services.gem_scoring import format_discount_percent
 from bot.services.gift_service import GiftService, SearchData
 from bot.services.links import Button, is_valid_url, lot_button
 from bot.services.lot_selection import attr_name, normalize_name
@@ -36,8 +38,15 @@ from bot.services.notification_service import (
     NotificationService,
 )
 from bot.services.references import resolve_collection
+from bot.services.scanner_service import (
+    SCAN_DISCLAIMER,
+    SCAN_LIMITATIONS,
+    ScanHit,
+    ScanOptions,
+    ScannerService,
+)
 from bot.services.search_parsing import KNOWN_MARKETS
-from bot.services.ton_units import format_ton
+from bot.services.ton_units import format_ton, ton_to_nanotons
 from bot.sources.base import GiftSource
 from bot.sources.models import Lot
 from bot.storage.database import SQLITE_MAX_INT, FilterStorage, SavedFilter
@@ -88,6 +97,7 @@ class WebContext:
     webapp_dir: Any
     check_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_manual_check: Optional[float] = None
+    scanner: Optional[ScannerService] = None
 
 
 # -- JSON-ответы ------------------------------------------------------------------
@@ -218,6 +228,63 @@ def build_search_command(body: dict[str, Any]) -> str:
     return "; ".join(parts)
 
 
+def _bool_field(body: dict[str, Any], key: str) -> bool:
+    """Логическое поле strict: только настоящий JSON bool, иначе 400."""
+    value = body.get(key, False)
+    if not isinstance(value, bool):
+        raise ApiError(400, f"«{key}» должно быть true или false")
+    return value
+
+
+def _markets_field(body: dict[str, Any]) -> tuple[str, ...]:
+    """Маркеты скана: по умолчанию только PORTALS; неизвестные — строго 400."""
+    value = body.get("markets")
+    if value is not None:
+        if not isinstance(value, list) or not value or len(value) > 6:
+            raise ApiError(400, "«markets» должен быть непустым списком маркетов")
+        result: list[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                raise ApiError(400, "маркеты должны быть строками")
+            cleaned = item.strip().upper()
+            if cleaned not in KNOWN_MARKETS:
+                raise ApiError(400, "неизвестный маркет; допустимо: " + ", ".join(KNOWN_MARKETS))
+            if cleaned not in result:
+                result.append(cleaned)
+        return tuple(result)
+    market = _market_field(body)
+    return (market,) if market is not None else ("PORTALS",)
+
+
+def build_scan_options(body: dict[str, Any]) -> ScanOptions:
+    """Собрать параметры POST /api/scan со строгими проверками (без float)."""
+    collection = _name_field(body, "collection", required=True) or ""
+    markets = _markets_field(body)
+    max_price_ton = _ton_field(body, "max_price_ton")
+    discount_text = _percent_field(body, "min_discount_model_pct")
+    discount: Optional[Decimal] = None
+    if discount_text is not None:
+        discount = Decimal(discount_text.replace(",", "."))
+        if discount < 0 or discount > Decimal("99"):
+            raise ApiError(400, "«min_discount_model_pct» должно быть от 0 до 99")
+    max_pages_raw = body.get("max_pages", 5)
+    if isinstance(max_pages_raw, bool) or not isinstance(max_pages_raw, int):
+        raise ApiError(400, "«max_pages» должно быть целым числом от 1 до 5")
+    if not 1 <= max_pages_raw <= 5:
+        raise ApiError(400, "«max_pages» должно быть целым числом от 1 до 5")
+    return ScanOptions(
+        collection=collection,
+        markets=markets,
+        max_price_nano=ton_to_nanotons(max_price_ton) if max_price_ton is not None else None,
+        require_monochrome=_bool_field(body, "require_monochrome"),
+        require_rare_model=_bool_field(body, "require_rare_model"),
+        require_nice_number=_bool_field(body, "require_nice_number"),
+        require_dark_backdrop=_bool_field(body, "require_dark_backdrop"),
+        min_discount_model_pct=discount,
+        max_pages=max_pages_raw,
+    )
+
+
 def build_filter_command(body: dict[str, Any]) -> str:
     """Собрать текст /add из проверенных полей фильтра."""
     parts = [_name_field(body, "collection", required=True) or ""]
@@ -266,6 +333,55 @@ def lot_json(lot: Lot) -> dict[str, Any]:
         "image_url": safe_https_url(lot.image_url),
         "url": safe_https_url(button.url) if button is not None else None,
     }
+
+
+def _scan_hit_json(hit: ScanHit) -> dict[str, Any]:
+    """Карточка находки: лот + причины, floor модели/фона и скидки строками."""
+    data = lot_json(hit.lot)
+    if not data["image_url"]:
+        data["image_url"] = safe_https_url(hit.model_image_url)
+    assessment = hit.assessment
+    data.update(
+        {
+            "reasons": list(hit.reasons),
+            "score": hit.score,
+            "monochrome": assessment.monochrome,
+            "monochrome_fallback": assessment.monochrome_fallback,
+            "dark_backdrop": assessment.dark_backdrop,
+            "neutral_backdrop": assessment.neutral_backdrop,
+            "rare_model": assessment.rare_model,
+            "rare_backdrop": assessment.rare_backdrop,
+            "nice_number": assessment.nice_number,
+            "number_category": assessment.number_category,
+            "model_floor_ton": (
+                format_ton(assessment.model_floor_nano)
+                if assessment.model_floor_nano is not None
+                else None
+            ),
+            "model_floor_nano": (
+                str(assessment.model_floor_nano)
+                if assessment.model_floor_nano is not None
+                else None
+            ),
+            "backdrop_floor_ton": (
+                format_ton(assessment.backdrop_floor_nano)
+                if assessment.backdrop_floor_nano is not None
+                else None
+            ),
+            "backdrop_floor_nano": (
+                str(assessment.backdrop_floor_nano)
+                if assessment.backdrop_floor_nano is not None
+                else None
+            ),
+            "model_floor_discount_percent": format_discount_percent(
+                assessment.model_floor_discount_percent
+            ),
+            "backdrop_floor_discount_percent": format_discount_percent(
+                assessment.backdrop_floor_discount_percent
+            ),
+        }
+    )
+    return data
 
 
 def _filter_json(saved: SavedFilter) -> dict[str, Any]:
@@ -373,9 +489,39 @@ async def get_collection_attributes(request: web.Request) -> web.Response:
     return json_response(
         {
             "name": canonical,
-            "models": [{"name": a.name, "rarity_per_mille": a.rarity_per_mille} for a in attributes.models],
-            "backdrops": [{"name": a.name, "rarity_per_mille": a.rarity_per_mille} for a in attributes.backdrops],
-            "symbols": [{"name": a.name, "rarity_per_mille": a.rarity_per_mille} for a in attributes.symbols],
+            "models": [
+                {
+                    "name": a.name,
+                    "rarity_per_mille": a.rarity_per_mille,
+                    "image_url": safe_https_url(a.image_url),
+                    "count": a.count,
+                    "floor_nano": str(a.floor_nano) if a.floor_nano is not None else None,
+                }
+                for a in attributes.models
+            ],
+            "backdrops": [
+                {
+                    "name": a.name,
+                    "rarity_per_mille": a.rarity_per_mille,
+                    "count": a.count,
+                    "floor_nano": str(a.floor_nano) if a.floor_nano is not None else None,
+                    "center_color": a.center_color,
+                    "edge_color": a.edge_color,
+                    "pattern_color": a.pattern_color,
+                    "text_color": a.text_color,
+                }
+                for a in attributes.backdrops
+            ],
+            "symbols": [
+                {
+                    "name": a.name,
+                    "rarity_per_mille": a.rarity_per_mille,
+                    "image_url": safe_https_url(a.image_url),
+                    "count": a.count,
+                    "floor_nano": str(a.floor_nano) if a.floor_nano is not None else None,
+                }
+                for a in attributes.symbols
+            ],
         }
     )
 
@@ -535,3 +681,41 @@ async def post_resume(request: web.Request) -> web.Response:
         raise ApiError(502, "уведомления не настроены: проверьте OWNER_ID и интервал в .env")
     message = await asyncio.to_thread(ctx.notifications.resume)
     return json_response({"paused": False, "message": message})
+
+
+async def post_scan(request: web.Request) -> web.Response:
+    """POST /api/scan: разовый скан находок (по умолчанию PORTALS).
+
+    Авторизация владельца — общий middleware /api/* (401/403 до обработчика).
+    save_rule=true дополнительно сохраняет правило для фоновых уведомлений.
+    """
+    ctx = ctx_of(request)
+    if ctx.scanner is None:
+        raise ApiError(502, "сканер находок не настроен: проверьте OWNER_ID в .env")
+    body = read_body(await request.read())
+    options = build_scan_options(body)
+    save_rule = _bool_field(body, "save_rule")
+    result = await asyncio.to_thread(ctx.scanner.run_scan, options)
+    saved_rule_id: Optional[int] = None
+    if save_rule:
+        rule = await asyncio.to_thread(
+            ctx.scanner.save_scan_rule, options, canonical_collection=result.collection
+        )
+        saved_rule_id = rule.id
+    return json_response(
+        {
+            "collection": result.collection,
+            "markets": list(result.markets),
+            "count": len(result.hits),
+            "viewed": result.viewed,
+            "unique": result.unique,
+            "page_cap_hit": result.page_cap_hit,
+            "pages_visited": result.pages_visited,
+            "max_pages": result.max_pages,
+            "lots": [_scan_hit_json(hit) for hit in result.hits],
+            "saved_rule_id": saved_rule_id,
+            "limitations": list(SCAN_LIMITATIONS),
+            "disclaimer": SCAN_DISCLAIMER,
+            "scope": SCOPE_NOTE,
+        }
+    )

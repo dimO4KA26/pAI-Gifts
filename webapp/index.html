@@ -61,6 +61,40 @@
         <p class="scope" id="filters-scope"></p>
       </section>
 
+      <!-- Находки на PORTALS -->
+      <section id="screen-scan" class="screen" aria-labelledby="screen-title">
+        <div class="card-block scan-controls">
+          <label class="field">Коллекция
+            <input id="scan-collection" type="text" list="collection-list" placeholder="например, Xmas Stocking" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="field">Маркет
+            <select id="scan-market">
+              <option value="PORTALS" selected>PORTALS</option>
+              <option value="MRKT">MRKT</option>
+              <option value="TONNEL">TONNEL</option>
+              <option value="GETGEMS">GETGEMS</option>
+              <option value="THERMOS">THERMOS</option>
+              <option value="THERMOS_ONCHAIN">THERMOS_ONCHAIN</option>
+            </select>
+          </label>
+          <label class="toggle-row"><input id="scan-monochrome" type="checkbox"> Монохром</label>
+          <label class="toggle-row"><input id="scan-rare" type="checkbox"> Редкая модель</label>
+          <label class="toggle-row"><input id="scan-number" type="checkbox"> Красивый номер</label>
+          <label class="toggle-row"><input id="scan-dark" type="checkbox"> Тёмный фон</label>
+          <label class="field">Макс. цена, TON (необязательно)
+            <input id="scan-max-price" type="text" inputmode="decimal" placeholder="например, 10" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="field">Мин. скидка от floor модели, % (необязательно)
+            <input id="scan-discount" type="text" inputmode="decimal" placeholder="например, 15" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="toggle-row"><input id="scan-save" type="checkbox"> Сохранить как правило для уведомлений</label>
+          <button id="scan-run" class="btn primary block" type="button">Сканировать</button>
+        </div>
+        <div id="scan-notes" class="notes"></div>
+        <div id="scan-results" class="grid" aria-live="polite"></div>
+        <p class="scope" id="scan-scope">Заявки на покупку (bid-orders) в Thermos недоступны для PORTALS — ориентир идёт на floor модели/фона/коллекции и следующий похожий лот на PORTALS. Невыставленные свежие улучшения (как в Gift Check AI) через открытый Thermos API недоступны. Цвет модели оценивается приближённо по иконке и не гарантирует визуальный «монохром» на 100%.</p>
+      </section>
+
       <!-- Статус -->
       <section id="screen-status" class="screen" aria-labelledby="screen-title">
         <div id="status-box" class="card-block"></div>
@@ -83,6 +117,10 @@
       <button class="tab" type="button" data-tab="filters" aria-selected="false">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg>
         <span>Фильтры</span>
+      </button>
+      <button class="tab" type="button" data-tab="scan" aria-selected="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12l3 5-9 13L3 8l3-5z"/><path d="M3 8h18M12 21L8.5 8 12 3l3.5 5L12 21"/></svg>
+        <span>Находки</span>
       </button>
       <button class="tab" type="button" data-tab="status" aria-selected="false">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>

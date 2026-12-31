@@ -27,6 +27,7 @@ from bot.services.texts import (
     NOTIFICATIONS_UNAVAILABLE_TEXT,
     NOTIFICATIONS_STATUS_UNAVAILABLE_TEXT,
     HELP_TEXT,
+    SCAN_UNAVAILABLE_TEXT,
     SETUP_HINT_TEXT,
     SETUP_START_TEXT,
     START_TEXT,
@@ -61,6 +62,7 @@ class MessageRouter:
         filter_service: Optional[FilterService] = None,
         notification_service: Optional[NotificationService] = None,
         mini_app_url: Optional[str] = None,
+        scanner_service=None,
     ) -> None:
         self._access = access
         # Адрес Mini App: принимается только https:// (проверка здесь и в main.py).
@@ -75,6 +77,9 @@ class MessageRouter:
         # фильтров отвечают честным «недоступны», остальные работают как раньше.
         self._filters = filter_service
         self._notifications = notification_service
+        # Необязателен ради обратной совместимости: без него /scan отвечает
+        # честным «недоступен», остальные команды работают как раньше.
+        self._scanner = scanner_service
 
     def handle_message(self, text: Optional[str], user_id: int) -> str:
         """Готовый текст ответа на сообщение (обратная совместимость).
@@ -125,6 +130,10 @@ class MessageRouter:
             return self._with_buttons(self._gift.deal_reply(args))
         if command == "models":
             return Reply(text=truncate_for_telegram(self._gift.models(args)))
+        if command == "scan":
+            if self._scanner is None:
+                return Reply(text=truncate_for_telegram(SCAN_UNAVAILABLE_TEXT))
+            return self._with_buttons(self._scanner.scan_reply(args))
         if command in ("pause", "resume", "status", "test"):
             if self._notifications is None:
                 unavailable = (

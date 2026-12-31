@@ -124,6 +124,7 @@ class WebServices:
     filters: object
     storage: object
     notifications: Optional[object]
+    scanner: Optional[object] = None
 
 
 @dataclass(frozen=True)
@@ -149,6 +150,7 @@ def create_app(config: WebConfig, services: WebServices) -> web.Application:
         storage=services.storage,
         notifications=services.notifications,
         webapp_dir=config.webapp_dir,
+        scanner=getattr(services, "scanner", None),
     )
     register_routes(app, config.webapp_dir)
     return app

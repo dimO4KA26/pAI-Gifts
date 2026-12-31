@@ -23,10 +23,27 @@ class Attribute:
 
     rarity_per_mille — сколько таких частей из тысячи (целое число).
     Для необязательных атрибутов (backdrop, symbol) может быть None.
+
+    Необязательные поля справочника коллекции (GET /api/v1/collections/{name};
+    все None по умолчанию, битые значения источника превращаются в None при
+    разборе, а не в ошибку):
+
+    * ``image_url`` — картинка модели/символа, только валидный https://;
+    * ``count`` / ``floor_nano`` — stats.count и stats.floor (floor строго
+      целыми нанотонами, int, без float);
+    * ``center_color``/``edge_color``/``pattern_color``/``text_color`` —
+      цвета фона целыми RGB 0..0xFFFFFF (для моделей/символов обычно None).
     """
 
     name: str
     rarity_per_mille: Optional[int] = None
+    image_url: Optional[str] = None
+    count: Optional[int] = None
+    floor_nano: Optional[int] = None
+    center_color: Optional[int] = None
+    edge_color: Optional[int] = None
+    pattern_color: Optional[int] = None
+    text_color: Optional[int] = None
 
 
 @dataclass(frozen=True)

@@ -211,15 +211,77 @@ class TestCollectionAttributes:
         )
         attrs = source.get_collection_attributes("Tama Gadget")
         assert attrs.name == "Tama Gadget"
-        assert Attribute(name="Icy Zebra", rarity_per_mille=11) in attrs.models
-        assert Attribute(name="Vivid Sky", rarity_per_mille=15) in attrs.models
-        assert Attribute(name="Pacific Cyan", rarity_per_mille=10) in attrs.backdrops
-        assert Attribute(name="Bascinet", rarity_per_mille=4) in attrs.symbols
+        assert Attribute(
+            name="Icy Zebra",
+            rarity_per_mille=11,
+            image_url="https://cdn.example/models/icy-zebra.png",
+            count=34,
+            floor_nano=8_465_999_999,
+        ) in attrs.models
+        assert Attribute(
+            name="Vivid Sky",
+            rarity_per_mille=15,
+            image_url="https://cdn.example/models/vivid-sky.png",
+            count=52,
+            floor_nano=7_850_100_000,
+        ) in attrs.models
+        assert Attribute(
+            name="Pacific Cyan",
+            rarity_per_mille=10,
+            count=29,
+            floor_nano=8_000_000_000,
+            center_color=5947046,
+            edge_color=4036026,
+            pattern_color=156813,
+            text_color=11988991,
+        ) in attrs.backdrops
+        assert Attribute(
+            name="Bascinet",
+            rarity_per_mille=4,
+            image_url="https://cdn.example/symbols/bascinet.png",
+            count=19,
+            floor_nano=9_000_000_000,
+        ) in attrs.symbols
+        # floor — строго целые нанотоны (int), никаких float.
+        assert type(attrs.models[0].floor_nano) is int
+        assert type(attrs.backdrops[0].floor_nano) is int
         # Имя коллекции с пробелом закодировано в пути (проверяем «сырой» путь).
         assert (
             recording.requests[0].url.raw_path
             == b"/api/v1/collections/Tama%20Gadget"
         )
+
+    def test_broken_optional_fields_become_none_without_crashing(self) -> None:
+        """Все дополнительные поля необязательны: битое/отсутствующее — None."""
+        data = load_sample("collection_attributes.json")
+        data["attributes"]["models"][0]["image_url"] = "http://cdn.example/zebra.png"
+        data["attributes"]["models"][0]["rarity_per_mille"] = "abc"
+        data["attributes"]["models"][0]["stats"] = {"count": "abc", "floor": "7.65"}
+        del data["attributes"]["models"][1]["stats"]
+        data["attributes"]["backdrops"][0]["center_color"] = 0x1_000_000
+        data["attributes"]["backdrops"][0]["edge_color"] = "red"
+        data["attributes"]["backdrops"][0]["pattern_color"] = 12.5
+        data["attributes"]["backdrops"][0]["stats"]["floor"] = 8000000000.5
+        source, _, _ = make_source([json_response(data)])
+        attrs = source.get_collection_attributes("Tama Gadget")
+
+        broken_model = attrs.models[0]
+        assert broken_model.name == "Icy Zebra"
+        assert broken_model.image_url is None  # http — не валидный https
+        assert broken_model.rarity_per_mille is None
+        assert broken_model.count is None
+        assert broken_model.floor_nano is None  # дробь — не целые нанотоны
+
+        missing_stats = attrs.models[1]
+        assert missing_stats.count is None
+        assert missing_stats.floor_nano is None
+
+        broken_backdrop = attrs.backdrops[0]
+        assert broken_backdrop.center_color is None  # вне 0..0xFFFFFF
+        assert broken_backdrop.edge_color is None
+        assert broken_backdrop.pattern_color is None
+        assert broken_backdrop.floor_nano is None
+        assert broken_backdrop.text_color == 11988991  # валидное поле сохранилось
 
     def test_missing_attributes_object_raises(self) -> None:
         """Если объекта attributes нет — ошибка формата, а не пустые списки молча."""

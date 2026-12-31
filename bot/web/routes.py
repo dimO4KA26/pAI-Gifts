@@ -52,6 +52,7 @@ def register_routes(app: web.Application, webapp_dir: Path) -> None:
     app.router.add_post("/api/filters", api.post_filter)
     app.router.add_delete("/api/filters/{filter_id}", api.delete_filter)
     app.router.add_post("/api/filters/check", api.post_filters_check)
+    app.router.add_post("/api/scan", api.post_scan)
     app.router.add_get("/api/status", api.get_status)
     app.router.add_post("/api/notifications/pause", api.post_pause)
     app.router.add_post("/api/notifications/resume", api.post_resume)

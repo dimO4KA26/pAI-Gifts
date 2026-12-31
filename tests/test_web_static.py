@@ -106,10 +106,15 @@ def test_mandatory_disclaimer_text_present():
 def test_bottom_tabs_present():
     scan = _scan_index()
     text = (WEBAPP / "index.html").read_text(encoding="utf-8")
-    for label in ("Поиск", "Сравнение", "Фильтры", "Статус"):
+    for label in ("Поиск", "Сравнение", "Фильтры", "Находки", "Статус"):
         assert f"<span>{label}</span>" in text
-    assert len(re.findall(r'class="tab( active)?"', text)) == 4
+    assert len(re.findall(r'class="tab( active)?"', text)) == 5
     assert "<svg" in text
+    # Вкладка «Находки»: маркет по умолчанию PORTALS и экран скана на месте.
+    assert 'value="PORTALS" selected' in text
+    assert 'id="screen-scan"' in text
+    assert 'id="scan-monochrome"' in text
+    assert 'id="scan-run"' in text
 
 
 def test_app_js_has_no_hardcoded_snow_red_hints():

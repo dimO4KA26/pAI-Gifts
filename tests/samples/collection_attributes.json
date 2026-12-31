@@ -29,6 +29,15 @@
         "pattern_color": 156813,
         "text_color": 11988991,
         "stats": {"count": 29, "floor": "8000000000"}
+      },
+      {
+        "name": "Onyx Black",
+        "rarity_per_mille": 14,
+        "center_color": 1052688,
+        "edge_color": 0,
+        "pattern_color": 0,
+        "text_color": 16777215,
+        "stats": {"count": 41, "floor": "7200000000"}
       }
     ],
     "symbols": [
