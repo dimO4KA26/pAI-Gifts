@@ -10,3 +10,12 @@ from __future__ import annotations
 
 class SearchCommandError(ValueError):
     """Команда (/search, /models, /add, /delete) написана в неверном формате или в ней ошибка."""
+
+
+class NameNotFoundError(SearchCommandError):
+    """Коллекция или атрибут не найдены в справочнике источника.
+
+    Текст ответа — тот же, что у текстовых методов (с подсказками). Нужна
+    структурным методам (Mini App API), чтобы отличить «не найдено» (404)
+    от ошибки формата команды (400).
+    """

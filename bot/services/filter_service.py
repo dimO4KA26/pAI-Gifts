@@ -45,7 +45,7 @@ from bot.services.common import (
     utc_now,
 )
 from bot.services.deal_service import format_percent
-from bot.services.errors import SearchCommandError
+from bot.services.errors import NameNotFoundError, SearchCommandError
 from bot.services.filter_parsing import parse_add_command
 from bot.services.formatting import with_deal_disclaimer
 from bot.services.lot_selection import (
@@ -83,6 +83,10 @@ FILTER_MAX_PAGES = 5
 _ID_PATTERN = re.compile(r"^\d+$")
 
 _ADD_EXAMPLE = "/add Xmas Stocking; разница=15"
+
+
+class FilterLimitError(ValueError):
+    """Уже сохранено MAX_FILTERS фильтров: текст готов для показа человеку."""
 
 
 @dataclass(frozen=True)
@@ -284,6 +288,8 @@ class FilterService:
         """Полная обработка /add: разбор, подсказки при опечатках, сохранение."""
         try:
             return self._add_filter(args)
+        except (NameNotFoundError, FilterLimitError) as error:
+            return str(error)
         except SearchCommandError as error:
             return f"⚠️ {error}"
         except TooManyFiltersError as error:
@@ -297,11 +303,26 @@ class FilterService:
             return INTERNAL_ERROR_TEXT
 
     def _add_filter(self, args: str) -> str:
+        saved, total = self.add_filter_data(args)
+        return (
+            f"✅ Фильтр сохранён (ID={saved.id}): {_describe_filter(saved)}\n"
+            f"Всего фильтров: {total} из {MAX_FILTERS}. "
+            "Список: /filters, удаление: /delete ID, проверка: /check"
+        )
+
+
+    def add_filter_data(self, args: str) -> tuple[SavedFilter, int]:
+        """Разобрать и сохранить фильтр: (сохранённый фильтр, всего фильтров).
+
+        Общая логика для /add и Mini App. Ошибки: SearchCommandError (формат),
+        NameNotFoundError (нет в справочнике), FilterLimitError (лимит до
+        проверки справочников), TooManyFiltersError/PriceTooLargeError (хранилище).
+        """
         parsed = parse_add_command(args)
 
         # Лимит проверяем до похода в справочники: быстро и без лишних запросов.
         if self._storage.count_filters() >= MAX_FILTERS:
-            return (
+            raise FilterLimitError(
                 f"⚠️ Достигнут лимит фильтров: уже сохранено {MAX_FILTERS} "
                 f"(максимум {MAX_FILTERS}). Сначала удалите один (/filters, "
                 "затем /delete ID), потом добавляйте новый."
@@ -311,7 +332,7 @@ class FilterService:
             self._source, parsed.collection, command_hint="/add"
         )
         if error_text is not None or collection_name is None:
-            return error_text or INTERNAL_ERROR_TEXT
+            raise NameNotFoundError(error_text or INTERNAL_ERROR_TEXT)
 
         model = parsed.model
         if model is not None:
@@ -319,7 +340,7 @@ class FilterService:
                 self._source, collection_name, "модель", "не найдена", "models", model
             )
             if error_text is not None or model is None:
-                return error_text or INTERNAL_ERROR_TEXT
+                raise NameNotFoundError(error_text or INTERNAL_ERROR_TEXT)
 
         backdrop = parsed.backdrop
         if backdrop is not None:
@@ -327,7 +348,7 @@ class FilterService:
                 self._source, collection_name, "фон", "не найден", "backdrops", backdrop
             )
             if error_text is not None or backdrop is None:
-                return error_text or INTERNAL_ERROR_TEXT
+                raise NameNotFoundError(error_text or INTERNAL_ERROR_TEXT)
 
         saved = self._storage.add_filter(
             collection_name,
@@ -336,12 +357,7 @@ class FilterService:
             max_price_nano=parsed.max_price_nano,
             min_diff_percent=parsed.min_diff_percent,
         )
-        total = self._storage.count_filters()
-        return (
-            f"✅ Фильтр сохранён (ID={saved.id}): {_describe_filter(saved)}\n"
-            f"Всего фильтров: {total} из {MAX_FILTERS}. "
-            "Список: /filters, удаление: /delete ID, проверка: /check"
-        )
+        return saved, self._storage.count_filters()
 
     # -- /filters ---------------------------------------------------------------
 

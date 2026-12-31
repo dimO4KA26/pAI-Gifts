@@ -33,6 +33,7 @@ bot/services/links.py). Прежний метод ``deal`` возвращает 
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Optional
 
@@ -63,7 +64,7 @@ from bot.services.references import resolve_attribute, resolve_collection
 from bot.services.search_parsing import ParsedSearchCommand, parse_search_command
 from bot.sources.base import GiftSource, Ordering, SearchFilters
 from bot.sources.exceptions import SourceError
-from bot.sources.models import BuyOrderTop, Lot
+from bot.sources.models import BuyOrderResult, BuyOrderTop, Lot
 
 logger = logging.getLogger(__name__)
 
@@ -225,6 +226,29 @@ def order_match_label(top: BuyOrderTop, subject: Lot) -> str:
 _order_match_label = order_match_label
 
 
+@dataclass
+class DealOutcome:
+    """Результат сравнения /deal в структурном виде (для Mini App).
+
+    Заполняется тем же проходом, что и текст ответа, поэтому данные и текст
+    не расходятся. ``text`` — готовый текст для Telegram (без оговорки).
+    ``name_error`` — коллекция или атрибут не найдены в справочнике.
+    """
+
+    text: str = ""
+    subject: Optional[Lot] = None
+    next_lot: Optional[Lot] = None
+    difference: Optional[str] = None
+    notes: tuple[str, ...] = ()
+    collection: str = ""
+    buy_order: Optional[BuyOrderResult] = None
+    buy_order_error: bool = False
+    viewed: int = 0
+    unique: int = 0
+    page_cap_hit: bool = False
+    name_error: bool = False
+
+
 class DealService:
     """Сравнение цен /deal. Синхронный: источник синхронный."""
 
@@ -260,7 +284,28 @@ class DealService:
         lots = [lot for lot in (subject, next_lot) if lot is not None]
         return Reply(text=text, buttons=tuple(buttons_for_lots(lots)))
 
-    def _deal(self, args: str) -> tuple[str, Optional[Lot], Optional[Lot]]:
+    def compare(self, args: str) -> DealOutcome:
+        """Структурное сравнение /deal для Mini App (те же правила, что у текста).
+
+        Ошибки формата — SearchCommandError, источник — SourceError; их
+        переводит веб-слой. Ошибки заявки на покупку не роняют сравнение.
+        """
+        outcome = DealOutcome()
+        text, subject, next_lot = self._deal(args, outcome)
+        outcome.text = text
+        outcome.subject = subject
+        outcome.next_lot = next_lot
+        return outcome
+
+    @staticmethod
+    def _name_failure(outcome: Optional[DealOutcome], text: str) -> str:
+        if outcome is not None:
+            outcome.name_error = True
+        return text
+
+    def _deal(
+        self, args: str, outcome: Optional[DealOutcome] = None
+    ) -> tuple[str, Optional[Lot], Optional[Lot]]:
         """Разбор и сравнение /deal: (текст, самый дешёвый лот, следующий похожий)."""
         parsed = parse_search_command(args)
 
@@ -268,7 +313,10 @@ class DealService:
             self._source, parsed.collection, command_hint="/deal"
         )
         if error_text is not None or collection_name is None:
-            return (error_text or INTERNAL_ERROR_TEXT), None, None
+            return self._name_failure(outcome, error_text or INTERNAL_ERROR_TEXT), None, None
+
+        if outcome is not None:
+            outcome.collection = collection_name
 
         model: Optional[str] = parsed.model
         if model is not None:
@@ -276,7 +324,7 @@ class DealService:
                 self._source, collection_name, "модель", "не найдена", "models", model
             )
             if error_text is not None or model is None:
-                return (error_text or INTERNAL_ERROR_TEXT), None, None
+                return self._name_failure(outcome, error_text or INTERNAL_ERROR_TEXT), None, None
 
         backdrop: Optional[str] = parsed.backdrop
         if backdrop is not None:
@@ -284,7 +332,7 @@ class DealService:
                 self._source, collection_name, "фон", "не найден", "backdrops", backdrop
             )
             if error_text is not None or backdrop is None:
-                return (error_text or INTERNAL_ERROR_TEXT), None, None
+                return self._name_failure(outcome, error_text or INTERNAL_ERROR_TEXT), None, None
 
         symbol: Optional[str] = parsed.symbol
         if symbol is not None:
@@ -292,7 +340,7 @@ class DealService:
                 self._source, collection_name, "символ", "не найден", "symbols", symbol
             )
             if error_text is not None or symbol is None:
-                return (error_text or INTERNAL_ERROR_TEXT), None, None
+                return self._name_failure(outcome, error_text or INTERNAL_ERROR_TEXT), None, None
 
         notes = list(parsed.notes)
         if parsed.markets:
@@ -368,6 +416,12 @@ class DealService:
             )
         )
 
+        if outcome is not None:
+            outcome.notes = tuple(notes)
+            outcome.viewed = len(loaded.items)
+            outcome.unique = len(next_deduped)
+            outcome.page_cap_hit = loaded.page_cap_hit
+
         def with_notes(text: str) -> str:
             return "\n\n".join([*notes, text]) if notes else text
 
@@ -397,8 +451,10 @@ class DealService:
                 next_lot.price_nano - subject.price_nano, next_lot.price_nano
             )
 
+        if outcome is not None:
+            outcome.difference = difference
         buy_order_text = self._buy_order_text(
-            collection_name, model, backdrop, symbol, subject
+            collection_name, model, backdrop, symbol, subject, outcome
         )
         return (
             format_deal_result(
@@ -419,6 +475,7 @@ class DealService:
         backdrop: Optional[str],
         symbol: Optional[str],
         subject: Lot,
+        outcome: Optional[DealOutcome] = None,
     ) -> str:
         """Строка лучшей заявки на покупку. Ошибка заявки не роняет /deal.
 
@@ -437,11 +494,15 @@ class DealService:
                 depth=DEAL_BUY_ORDER_DEPTH,
             )
         except SourceError:
+            if outcome is not None:
+                outcome.buy_order_error = True
             return (
                 "⚠️ заявка на покупку: не удалось получить (источник данных "
                 "недоступен или прислал неожиданный ответ)."
             )
 
+        if outcome is not None:
+            outcome.buy_order = result
         top = result.top
         if top is None:
             if result.levels:

@@ -15,7 +15,7 @@ import re
 import sqlite3
 import sys
 from pathlib import Path
-from typing import NoReturn
+from typing import NoReturn, Optional
 
 from dotenv import load_dotenv
 
@@ -69,6 +69,36 @@ _ENV_READ_INSTRUCTION = (
     "Проверьте, что файл .env существует, доступен для чтения и сохранён "
     "в кодировке UTF-8, затем запустите бота снова."
 )
+
+_MINI_APP_DEFAULT_HOST = "127.0.0.1"
+_MINI_APP_DEFAULT_PORT = 8080
+
+
+def _mini_app_config(owner_id: Optional[int]) -> Optional[tuple[str, str, int]]:
+    """Прочитать настройки Mini App из .env или вернуть None (выключен).
+
+    Включается только при строго https:// в MINI_APP_URL и валидном OWNER_ID.
+    Неверные значения — предупреждение в консоль, бот работает без Mini App.
+    """
+    from bot.services.links import is_valid_url
+
+    url = (os.getenv("MINI_APP_URL") or "").strip()
+    if not url:
+        return None
+    if owner_id is None:
+        print("ВНИМАНИЕ: MINI_APP_URL задан, но OWNER_ID не настроен — Mini App выключен.")
+        return None
+    if not url.startswith("https://") or not is_valid_url(url):
+        print("ВНИМАНИЕ: MINI_APP_URL должен начинаться с https:// — Mini App выключен.")
+        return None
+    host = (os.getenv("MINI_APP_HOST") or "").strip() or _MINI_APP_DEFAULT_HOST
+    port_text = (os.getenv("MINI_APP_PORT") or "").strip() or str(_MINI_APP_DEFAULT_PORT)
+    # isascii() до int(): юникодные цифры («²») проходят isdigit(), но int() на них падает.
+    if not (port_text.isascii() and port_text.isdigit()) or not 1 <= int(port_text) <= 65535:
+        print("ВНИМАНИЕ: MINI_APP_PORT должен быть числом от 1 до 65535 — Mini App выключен.")
+        return None
+    return url, host, int(port_text)
+
 
 _DB_OPEN_INSTRUCTION = (
     "Не удалось открыть или создать базу данных data/bot.db: {error}\n"
@@ -170,21 +200,54 @@ def main() -> int:
                     source, storage, None, settings=NotificationSettings(interval, max_hour),
                     owner_id=access.owner_id,
                 )
+        gift_service = GiftService(source)
+        mini_app_url: Optional[str] = None
+        web_server = None
+        mini_app = _mini_app_config(access.owner_id)
+        if mini_app is not None:
+            # aiohttp импортируется только когда Mini App включён.
+            from bot.web.server import WebConfig, WebServer, WebServices
+
+            url, host, port = mini_app
+            web_server = WebServer(
+                WebConfig(
+                    host=host,
+                    port=port,
+                    bot_token=token,
+                    owner_id=access.owner_id,
+                    webapp_dir=Path(__file__).resolve().parent.parent / "webapp",
+                ),
+                WebServices(
+                    source=source,
+                    gift=gift_service,
+                    filters=filter_service,
+                    storage=storage,
+                    notifications=notifications,
+                ),
+            )
+            mini_app_url = url
         router_service = MessageRouter(
             access=access,
-            gift_service=GiftService(source),
+            gift_service=gift_service,
             filter_service=filter_service,
             notification_service=notifications,
+            mini_app_url=mini_app_url,
         )
 
         try:
             # Сервис уведомлений передаётся явно: его же run_bot запустит
             # фоновым циклом внутри polling.
+            run_kwargs = {}
+            if web_server is not None:
+                # Передаём только когда Mini App включён: без MINI_APP_URL вызов
+                # run_bot прежний (совместимость с существующими тестами и кодом).
+                run_kwargs["web_server"] = web_server
             return run_bot(
                 token=token,
                 service=router_service,
                 close_service=close_source,
                 notifications=notifications,
+                **run_kwargs,
             )
         except KeyboardInterrupt:
             print("\nБот остановлен.")

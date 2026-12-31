@@ -17,11 +17,13 @@ from bot.services.access import AccessDecision, AccessPolicy
 from bot.services.filter_service import FilterService
 from bot.services.formatting import TELEGRAM_MAX_LENGTH, truncate_for_telegram
 from bot.services.gift_service import GiftService
-from bot.services.links import Reply
+from bot.services.links import Reply, is_valid_url
 from bot.services.notification_service import NotificationService
 from bot.services.texts import (
     DENIAL_TEXT,
     FILTERS_UNAVAILABLE_TEXT,
+    MINI_APP_DISABLED_TEXT,
+    MINI_APP_OPEN_TEXT,
     NOTIFICATIONS_UNAVAILABLE_TEXT,
     NOTIFICATIONS_STATUS_UNAVAILABLE_TEXT,
     HELP_TEXT,
@@ -58,8 +60,16 @@ class MessageRouter:
         gift_service: GiftService,
         filter_service: Optional[FilterService] = None,
         notification_service: Optional[NotificationService] = None,
+        mini_app_url: Optional[str] = None,
     ) -> None:
         self._access = access
+        # Адрес Mini App: принимается только https:// (проверка здесь и в main.py).
+        # Кнопка показывается только владельцу — см. ветку ALLOWED ниже.
+        self._mini_app_url = (
+            mini_app_url
+            if mini_app_url is not None and mini_app_url.startswith("https://") and is_valid_url(mini_app_url)
+            else None
+        )
         self._gift = gift_service
         # Необязателен ради обратной совместимости: без него команды
         # фильтров отвечают честным «недоступны», остальные работают как раньше.
@@ -99,7 +109,14 @@ class MessageRouter:
         if command is None:
             return Reply(text=UNKNOWN_MESSAGE_TEXT)
         if command == "start":
-            return Reply(text=truncate_for_telegram(START_TEXT))
+            return Reply(
+                text=truncate_for_telegram(START_TEXT),
+                web_app_url=self._mini_app_url,
+            )
+        if command == "app":
+            if self._mini_app_url is None:
+                return Reply(text=truncate_for_telegram(MINI_APP_DISABLED_TEXT))
+            return Reply(text=MINI_APP_OPEN_TEXT, web_app_url=self._mini_app_url)
         if command == "help":
             return Reply(text=truncate_for_telegram(HELP_TEXT))
         if command == "search":

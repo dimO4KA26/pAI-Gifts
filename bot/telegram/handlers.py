@@ -12,7 +12,12 @@ import asyncio
 from typing import Optional, Protocol
 
 from aiogram import Router
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    WebAppInfo,
+)
 
 from bot.services.links import Reply
 
@@ -29,14 +34,23 @@ def _build_reply_markup(reply: Reply) -> Optional[InlineKeyboardMarkup]:
     Возвращает None, если кнопок нет — тогда сообщение отправляется без
     клавиатуры. Выбор URL и текста кнопок делает логика (bot/services).
     """
-    if not reply.buttons:
+    rows = [
+        [InlineKeyboardButton(text=button.text, url=button.url)]
+        for button in reply.buttons
+    ]
+    if reply.web_app_url:
+        # Кнопка Mini App — только когда логика явно её выдала (владельцу, https).
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="Открыть Mini App",
+                    web_app=WebAppInfo(url=reply.web_app_url),
+                )
+            ]
+        )
+    if not rows:
         return None
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text=button.text, url=button.url)]
-            for button in reply.buttons
-        ]
-    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def handle_message(message: Message, service: MessageService) -> None:

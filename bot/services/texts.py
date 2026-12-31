@@ -147,3 +147,13 @@ UNKNOWN_COMMAND_TEXT = (
 UNKNOWN_MESSAGE_TEXT = (
     f"Я понимаю только текстовые команды: {COMMANDS_LIST_TEXT}. Примеры: /help"
 )
+
+MINI_APP_OPEN_TEXT = (
+    "Откройте интерфейс кнопкой ниже. Он работает только внутри Telegram "
+    "и только для владельца бота."
+)
+
+MINI_APP_DISABLED_TEXT = (
+    "Mini App выключен. Чтобы включить, задайте в .env адрес MINI_APP_URL "
+    "(строго https://). Подробности — в README.md, раздел «Mini App»."
+)
