@@ -10,11 +10,17 @@ traceback до пользователя не доходит.
 ``deal_reply``, задача 6): они возвращают ``Reply`` — текст плюс Inline-кнопки
 (простые данные из bot/services/links.py), а прежние методы возвращают только
 текст.
+
+Для Mini App (bot/web) есть структурные методы ``search_data`` и ``deal_data``:
+они используют ту же подготовку запроса и те же правила сравнения, но
+возвращают данные, а не текст. Ошибка «коллекция/атрибут не найден» там
+поднимается как NameNotFoundError.
 """
 
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import Optional
 
 from bot.services.common import (
@@ -23,8 +29,8 @@ from bot.services.common import (
     source_error_text,
     utc_now,
 )
-from bot.services.deal_service import DealService
-from bot.services.errors import SearchCommandError
+from bot.services.deal_service import DealOutcome, DealService
+from bot.services.errors import NameNotFoundError, SearchCommandError
 from bot.services.formatting import SEARCH_LIMIT, format_models, format_search_result
 from bot.services.links import Reply, buttons_for_lots
 from bot.services.references import resolve_attribute, resolve_collection
@@ -36,6 +42,17 @@ from bot.sources.models import CollectionAttributes, Lot
 logger = logging.getLogger(__name__)
 
 _SUGGEST_LIMIT = 3
+
+
+@dataclass(frozen=True)
+class SearchData:
+    """Структурный результат /search для Mini App: показанные лоты и честные счётчики."""
+
+    lots: tuple[Lot, ...]
+    count: int
+    viewed: int
+    notes: tuple[str, ...]
+    collection: str
 
 
 class GiftService:
@@ -69,15 +86,21 @@ class GiftService:
             return Reply(text=INTERNAL_ERROR_TEXT)
         return Reply(text=text, buttons=tuple(buttons_for_lots(items)))
 
-    def _search(self, args: str) -> tuple[str, list[Lot]]:
-        """Разбор и поиск /search: возвращает (текст ответа, показанные лоты)."""
+    def _prepare_search(
+        self, args: str
+    ) -> tuple[Optional[SearchFilters], tuple[str, ...], Optional[str]]:
+        """Разобрать команду и разрешить названия по справочникам.
+
+        Возвращает (фильтры для источника, примечания, текст ошибки имени).
+        Ошибка формата команды поднимается как SearchCommandError.
+        """
         parsed = parse_search_command(args)
 
         collection_name, error_text = resolve_collection(
             self._source, parsed.collection, limit=_SUGGEST_LIMIT
         )
         if error_text is not None or collection_name is None:
-            return (error_text or INTERNAL_ERROR_TEXT), []
+            return None, (), (error_text or INTERNAL_ERROR_TEXT)
 
         model: Optional[str] = parsed.model
         if model is not None:
@@ -91,7 +114,7 @@ class GiftService:
                 limit=_SUGGEST_LIMIT,
             )
             if error_text is not None or model is None:
-                return (error_text or INTERNAL_ERROR_TEXT), []
+                return None, (), (error_text or INTERNAL_ERROR_TEXT)
 
         backdrop: Optional[str] = parsed.backdrop
         if backdrop is not None:
@@ -105,7 +128,7 @@ class GiftService:
                 limit=_SUGGEST_LIMIT,
             )
             if error_text is not None or backdrop is None:
-                return (error_text or INTERNAL_ERROR_TEXT), []
+                return None, (), (error_text or INTERNAL_ERROR_TEXT)
 
         symbol: Optional[str] = parsed.symbol
         if symbol is not None:
@@ -119,7 +142,7 @@ class GiftService:
                 limit=_SUGGEST_LIMIT,
             )
             if error_text is not None or symbol is None:
-                return (error_text or INTERNAL_ERROR_TEXT), []
+                return None, (), (error_text or INTERNAL_ERROR_TEXT)
 
         filters = SearchFilters(
             collection=collection_name,
@@ -134,14 +157,40 @@ class GiftService:
             page=1,
             per_page=SEARCH_LIMIT,
         )
+        return filters, tuple(parsed.notes), None
+
+    def _search(self, args: str) -> tuple[str, list[Lot]]:
+        """Разбор и поиск /search: возвращает (текст ответа, показанные лоты)."""
+        filters, notes, error_text = self._prepare_search(args)
+        if error_text is not None or filters is None:
+            return (error_text or INTERNAL_ERROR_TEXT), []
+
         result = self._source.search_lots(filters)
         formatted = format_search_result(result, now=self._now_provider())
         # Лоты, которые реально показаны в ответе (первые SEARCH_LIMIT) —
         # именно для них строим кнопки (задача 6).
         items = list(result.items)[:SEARCH_LIMIT]
-        if parsed.notes:
-            return "\n".join([*parsed.notes, formatted]), items
+        if notes:
+            return "\n".join([*notes, formatted]), items
         return formatted, items
+
+    def search_data(self, args: str) -> SearchData:
+        """Структурный /search для Mini App: без текста, с теми же правилами.
+
+        Поднимает SearchCommandError (формат), NameNotFoundError (нет в
+        справочнике) и SourceError (источник) — их переводит веб-слой.
+        """
+        filters, notes, error_text = self._prepare_search(args)
+        if error_text is not None or filters is None:
+            raise NameNotFoundError(error_text or INTERNAL_ERROR_TEXT)
+        result = self._source.search_lots(filters)
+        return SearchData(
+            lots=tuple(list(result.items)[:SEARCH_LIMIT]),
+            count=result.count,
+            viewed=len(result.items),
+            notes=notes,
+            collection=filters.collection,
+        )
 
     # -- /models --------------------------------------------------------------------
 
@@ -187,3 +236,7 @@ class GiftService:
     def deal_reply(self, args: str) -> Reply:
         """Как ``deal``, но с кнопками под ответом (задача 6)."""
         return self._deal_service.deal_reply(args)
+
+    def deal_data(self, args: str) -> DealOutcome:
+        """Структурное сравнение /deal для Mini App (см. DealService.compare)."""
+        return self._deal_service.compare(args)

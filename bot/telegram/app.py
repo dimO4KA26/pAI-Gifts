@@ -93,11 +93,17 @@ def run_bot(
     service: MessageService,
     close_service: Optional[Callable[[], None]] = None,
     notifications=None,
+    web_server=None,
 ) -> int:
     """Запустить polling бота. Вернуть код выхода (0 — штатная остановка).
 
     Остановка — Ctrl+C (KeyboardInterrupt); обработку сигналов внутри aiogram
     не включаем (на Windows loop.add_signal_handler не поддерживается).
+
+    ``web_server`` — необязательный объект с ``async start()``/``async stop()``
+    (Mini App, bot/web/server.py). Он запускается в ЭТОМ ЖЕ event loop перед
+    polling и останавливается в finally, даже если polling завершился ошибкой.
+    Без него поведение бота прежнее.
 
     ``notifications`` передаётся явно из bot/main.py. Если его не передали,
     берём сервис уведомлений из самой службы сообщений (``_notifications``).
@@ -130,6 +136,7 @@ def run_bot(
         bot: Optional[Bot] = None
         notification_task = None
         sender = None
+        web_started = False
         try:
             bot = Bot(token=token)
             dispatcher = Dispatcher()
@@ -137,6 +144,9 @@ def run_bot(
             # Сбрасываем «хвост» апдейтов, чтобы бот не отвечал на старые
             # сообщения после перезапуска.
             await bot.delete_webhook(drop_pending_updates=True)
+            if web_server is not None:
+                # Сбой запуска веб-сервера не должен ронять бота: start() сам предупредит.
+                web_started = bool(await web_server.start())
             if active_notifications is not None:
                 sender = TelegramNotificationSender(
                     bot, active_notifications.owner_id, asyncio.get_running_loop()
@@ -203,6 +213,11 @@ def run_bot(
                     pass
                 except Exception:  # noqa: BLE001 — cleanup не должен маскировать сбой
                     logger.exception("не удалось остановить фоновый цикл уведомлений")
+            if web_server is not None and web_started:
+                try:
+                    await web_server.stop()
+                except Exception:  # noqa: BLE001 — cleanup не маскирует ошибку
+                    logger.exception("не удалось остановить Mini App")
             if bot is not None:
                 try:
                     await bot.session.close()

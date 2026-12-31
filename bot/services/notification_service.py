@@ -15,6 +15,7 @@ from typing import Callable, Optional, Protocol
 
 from bot.services.common import NowProvider, utc_now
 from bot.services.filter_service import (
+    CheckResult,
     FILTER_MAX_PAGES,
     FILTER_SEARCH_PER_PAGE,
     FilterService,
@@ -45,6 +46,28 @@ class NotificationSender(Protocol):
 class NotificationSettings:
     interval_seconds: float = 60.0
     max_per_hour: int = 10
+
+
+# Сколько ждать занятого автоцикла перед ручным /check из Mini App.
+CYCLE_WAIT_SECONDS = 20.0
+
+
+class CheckBusyError(RuntimeError):
+    """Ручная проверка сейчас невозможна (цикл занят или бот останавливается)."""
+
+
+@dataclass(frozen=True)
+class NotificationStatus:
+    """Состояние уведомлений одним снимком (данные, без текста)."""
+
+    paused: bool
+    last_success_msk: Optional[str]
+    last_error: Optional[str]
+    get_failures: int
+    disappeared: int
+    delivery_failures: int
+    sent_last_hour: int
+    max_per_hour: int
 
 
 @dataclass
@@ -425,18 +448,54 @@ class NotificationService:
             self._paused = False
         return "Автоматическая проверка возобновлена."
 
-    def status(self) -> str:
-        last = self._last_success.astimezone(MSK).strftime("%Y-%m-%d %H:%M:%S МСК") if self._last_success else "ещё не было"
+    def status_snapshot(self) -> "NotificationStatus":
+        """Состояние уведомлений как данные (для /status и Mini App)."""
+        last = (
+            self._last_success.astimezone(MSK).strftime("%Y-%m-%d %H:%M:%S МСК")
+            if self._last_success
+            else None
+        )
         sent = self._storage.count_sent_since(int(self._now().timestamp()) - 3600)
+        return NotificationStatus(
+            paused=self._is_paused(),
+            last_success_msk=last,
+            last_error=self._last_error,
+            get_failures=self._last_get_failures,
+            disappeared=self._last_disappeared,
+            delivery_failures=self._last_delivery_failures,
+            sent_last_hour=sent,
+            max_per_hour=self._settings.max_per_hour,
+        )
+
+    def manual_check(self) -> "CheckResult":
+        """Ручной /check через ТОТ ЖЕ лок цикла, что и автоуведомления.
+
+        Пока идёт автоцикл, ждём его до CYCLE_WAIT_SECONDS; если не дождались —
+        CheckBusyError (веб-слой отвечает 429). Временные владения лотами
+        (claims) возвращает сам CheckResult после доставки ответа, поэтому
+        автоцикл не отправит тот же лот параллельно.
+        """
+        if not self._cycle_lock.acquire(timeout=CYCLE_WAIT_SECONDS):
+            raise CheckBusyError("автоматическая проверка занята, попробуйте через минуту")
+        try:
+            if self._is_stopped():
+                raise CheckBusyError("бот останавливается, проверка недоступна")
+            return self._filters.check_filters_for_delivery("")
+        finally:
+            self._cycle_lock.release()
+
+    def status(self) -> str:
+        snap = self.status_snapshot()
+        last = snap.last_success_msk or "ещё не было"
         return (
             "Состояние уведомлений:\n"
-            f"Пауза: {'да' if self._is_paused() else 'нет'}\n"
+            f"Пауза: {'да' if snap.paused else 'нет'}\n"
             f"Последняя удачная проверка: {last}\n"
-            f"Последняя ошибка: {self._last_error or 'нет'}\n"
-            f"GET-перепроверки в последнем цикле: сбоев {self._last_get_failures}, "
-            f"исчезнувших лотов (404) — {self._last_disappeared}\n"
-            f"Ошибок доставки: {self._last_delivery_failures}\n"
-            f"Отправлено за последний час: {sent} из {self._settings.max_per_hour}"
+            f"Последняя ошибка: {snap.last_error or 'нет'}\n"
+            f"GET-перепроверки в последнем цикле: сбоев {snap.get_failures}, "
+            f"исчезнувших лотов (404) — {snap.disappeared}\n"
+            f"Ошибок доставки: {snap.delivery_failures}\n"
+            f"Отправлено за последний час: {snap.sent_last_hour} из {snap.max_per_hour}"
         )
 
     def test_reply(self) -> Reply:

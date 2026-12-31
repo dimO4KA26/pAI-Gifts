@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="light dark">
+  <title>pAI-Gifts</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <!-- Экран-заглушка вне Telegram: без данных и без запросов к /api/* -->
+  <section id="outside" class="outside hidden" aria-live="polite">
+    <div class="outside-card">
+      <h1>pAI-Gifts</h1>
+      <p>Откройте интерфейс через кнопку в Telegram-боте.</p>
+      <p class="muted">Эта страница работает только внутри Telegram и только для владельца бота.</p>
+    </div>
+  </section>
+
+  <div id="app" class="app hidden">
+    <header class="topbar">
+      <h1 id="screen-title" class="title">Поиск</h1>
+      <span id="user-hint" class="muted small"></span>
+    </header>
+
+    <main class="content">
+      <!-- Поиск -->
+      <section id="screen-search" class="screen active" aria-labelledby="screen-title">
+        <div class="row between">
+          <button id="open-search" class="btn primary" type="button">Настроить поиск</button>
+        </div>
+        <div id="chips" class="chips" aria-label="Активные параметры поиска"></div>
+        <div id="search-notes" class="notes"></div>
+        <div id="results" class="grid" aria-live="polite"></div>
+        <p class="scope" id="search-scope"></p>
+      </section>
+
+      <!-- Сравнение -->
+      <section id="screen-compare" class="screen" aria-labelledby="screen-title">
+        <div class="row between">
+          <p class="muted small" id="compare-hint">Сравнение строится по параметрам из «Поиска».</p>
+          <button id="compare-refresh" class="btn ghost" type="button">Обновить</button>
+        </div>
+        <div id="compare" aria-live="polite"></div>
+        <p class="scope" id="compare-scope"></p>
+      </section>
+
+      <!-- Фильтры -->
+      <section id="screen-filters" class="screen" aria-labelledby="screen-title">
+        <div class="row between">
+          <span id="filters-count" class="muted small"></span>
+          <button id="add-filter" class="btn primary" type="button">Добавить фильтр</button>
+        </div>
+        <div id="filters-list" class="list"></div>
+        <div class="row between">
+          <button id="check-now" class="btn ghost" type="button">Проверить сейчас</button>
+        </div>
+        <div id="check-results" aria-live="polite"></div>
+        <p class="scope" id="filters-scope"></p>
+      </section>
+
+      <!-- Статус -->
+      <section id="screen-status" class="screen" aria-labelledby="screen-title">
+        <div id="status-box" class="card-block"></div>
+        <div class="row">
+          <button id="toggle-pause" class="btn primary" type="button">Пауза / возобновить</button>
+        </div>
+        <p class="scope" id="status-scope"></p>
+      </section>
+    </main>
+
+    <nav class="tabbar" aria-label="Разделы">
+      <button class="tab active" type="button" data-tab="search" aria-selected="true">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
+        <span>Поиск</span>
+      </button>
+      <button class="tab" type="button" data-tab="compare" aria-selected="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19V9M10 19V5M16 19v-7M22 19H2"/></svg>
+        <span>Сравнение</span>
+      </button>
+      <button class="tab" type="button" data-tab="filters" aria-selected="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg>
+        <span>Фильтры</span>
+      </button>
+      <button class="tab" type="button" data-tab="status" aria-selected="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>
+        <span>Статус</span>
+      </button>
+    </nav>
+  </div>
+
+  <div id="scrim" class="scrim hidden"></div>
+  <section id="sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" aria-hidden="true">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-head">
+      <h2 id="sheet-title">Параметры</h2>
+      <button id="sheet-close" class="btn ghost small" type="button" aria-label="Закрыть">Закрыть</button>
+    </div>
+    <div id="sheet-body" class="sheet-body"></div>
+  </section>
+
+  <datalist id="collection-list"></datalist>
+  <datalist id="model-list"></datalist>
+  <datalist id="backdrop-list"></datalist>
+  <datalist id="symbol-list"></datalist>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

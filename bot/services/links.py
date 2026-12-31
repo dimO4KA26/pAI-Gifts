@@ -61,6 +61,8 @@ class Reply:
     buttons: tuple[Button, ...] = ()
     on_delivered: Optional[Callable[[], None]] = None
     on_finished: Optional[Callable[[], None]] = None
+    # HTTPS-адрес Mini App для кнопки WebApp (задаёт MessageRouter только владельцу).
+    web_app_url: Optional[str] = None
 
     def deliver(self) -> None:
         """Подтвердить доставку и выполнить последующее действие, если оно есть."""
