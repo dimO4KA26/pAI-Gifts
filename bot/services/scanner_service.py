@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 import urllib.request
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -43,6 +44,7 @@ from bot.services.lot_selection import (
     normalize_name,
     sample_note,
 )
+from bot.services.monochrome_catalog import find_monochrome_combo
 from bot.services.references import resolve_collection
 from bot.services.ton_units import ton_to_nanotons
 from bot.sources.base import GiftSource, Ordering, SearchFilters
@@ -70,6 +72,8 @@ SCAN_LIMITATIONS: tuple[str, ...] = (
     "Thermos API недоступны.",
     "Цвет модели оценивается приближённо по иконке и не гарантирует "
     "визуальный «монохром» на 100%.",
+    "Пары из канала @gifts_monochrome — ручная подборка; цены канала (часто "
+    "GRAM) не используются как цены в TON, настоящие цены и floor берутся из Thermos.",
 )
 
 # Сколько находок показываем в текстовом ответе /scan (в Mini App — все).
@@ -220,6 +224,7 @@ class ScanHit:
     lot: Lot
     assessment: GemScore
     model_image_url: Optional[str] = None
+    monochrome_combo: object = None
 
     @property
     def reasons(self) -> tuple[str, ...]:
@@ -228,6 +233,11 @@ class ScanHit:
     @property
     def score(self) -> int:
         return self.assessment.score
+
+    @property
+    def monochrome_source(self) -> Optional[str]:
+        """Источник монохрома: curated_monochrome / color_match / fallback."""
+        return self.assessment.monochrome_source
 
 
 @dataclass(frozen=True)
@@ -408,9 +418,13 @@ class ScannerService:
         allowed_image_hosts: tuple[str, ...] = (),
         max_pages: int = SCAN_MAX_PAGES,
         per_page: int = SCAN_SEARCH_PER_PAGE,
+        monochrome_catalog: object = None,
     ) -> None:
         self._source = source
         self._storage = storage
+        # Хранилище с таблицей monochrome_combos (или None): каталог
+        # @gifts_monochrome необязателен, без него работает цветовая проверка.
+        self._monochrome_catalog = monochrome_catalog
         self._allowed_image_hosts = tuple(allowed_image_hosts)
         self._image_fetcher: ImageFetcher = (
             image_fetcher if image_fetcher is not None else self._fetch_default_image
@@ -554,11 +568,18 @@ class ScannerService:
             model_rgb = self._model_color(
                 canonical, model_info, need_color=need_color, local_cache=color_cache
             )
+            combo = find_monochrome_combo(
+                self._monochrome_catalog,
+                lot.collection,
+                model_name,
+                backdrop_name,
+            )
             assessment = score_lot(
                 lot,
                 model_info=model_info,
                 backdrop_info=backdrop_info,
                 model_rgb=model_rgb,
+                monochrome_combo=combo,
             )
             if not self._passes_filters(lot, assessment, options):
                 continue
@@ -569,6 +590,7 @@ class ScannerService:
                     model_image_url=(
                         model_info.image_url if model_info is not None else None
                     ),
+                    monochrome_combo=combo,
                 )
             )
 
@@ -584,6 +606,39 @@ class ScannerService:
             max_pages=effective_pages,
             per_page=self._per_page,
         )
+
+    def run_scans(
+        self,
+        options_list: list[ScanOptions],
+        *,
+        page_delay_seconds: float = 0.5,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> list[ScanResult]:
+        """Последовательно просканировать несколько коллекций.
+
+        Между коллекциями — пауза: запросы к Thermos идут без перегрузки.
+        Сбой по одной коллекции (не найдена, ошибка источника, внутренняя
+        ошибка) не отменяет остальные: результат по ней просто не добавляется,
+        а вызывающий увидит это по возвращённому списку (и по своему списку
+        ошибок при необходимости).
+        """
+        results: list[ScanResult] = []
+        for index, options in enumerate(options_list):
+            if index:
+                try:
+                    sleep(page_delay_seconds)
+                except Exception:  # noqa: BLE001 — пауза не критична
+                    logger.exception("пауза между коллекциями не выполнена")
+            try:
+                results.append(self.run_scan(options))
+            except Exception as error:  # noqa: BLE001 — частичный сбой допустим
+                logger.warning(
+                    "скан коллекции %r не удался: %s",
+                    options.collection,
+                    type(error).__name__,
+                )
+                continue
+        return results
 
     @staticmethod
     def _passes_filters(lot: Lot, assessment: GemScore, options: ScanOptions) -> bool:
@@ -714,6 +769,10 @@ def format_scan_result(result: ScanResult) -> Reply:
         )
         if hit.reasons:
             lines.append("   причины: " + "; ".join(hit.reasons))
+        if hit.assessment.curated_monochrome:
+            lines.append("   монохром: @gifts_monochrome (ручная подборка)")
+        elif hit.assessment.monochrome:
+            lines.append("   монохром: цвет иконки (приближённо)")
     lines.append("")
     lines.append("Ограничения: " + " ".join(SCAN_LIMITATIONS))
     lines.append(f"⚠️ {SCAN_DISCLAIMER}")
@@ -749,6 +808,10 @@ def format_scan_hit(hit: ScanHit) -> Reply:
     if hit.reasons:
         lines.append("Почему находка:")
         lines.extend(f"— {reason}" for reason in hit.reasons)
+    if hit.assessment.curated_monochrome:
+        lines.append("Монохром: @gifts_monochrome (ручная подборка)")
+    elif hit.assessment.monochrome:
+        lines.append("Монохром: цвет иконки (приближённо)")
     lines.append("")
     lines.append("Ограничения: " + " ".join(SCAN_LIMITATIONS))
     lines.append(f"⚠️ {SCAN_DISCLAIMER}")

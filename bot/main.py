@@ -146,6 +146,7 @@ def main() -> int:
     from bot.services.notification_service import NotificationService, NotificationSettings
     from bot.services.gift_service import GiftService
     from bot.services.message_router import MessageRouter
+    from bot.services.monochrome_catalog import MonochromeSyncer
     from bot.services.scanner_service import ScannerService
     from bot.sources.thermos import ThermosSource
     from bot.storage.database import FilterStorage
@@ -184,7 +185,13 @@ def main() -> int:
                 "в режиме настройки (на /start покажет ваш ID)."
             )
         filter_service = FilterService(source, storage)
-        scanner_service = ScannerService(source, storage)
+        # Каталог @gifts_monochrome лежит в той же SQLite-базе; при старте
+        # бота канал НЕ обходится (только таблица создаётся) — догрузка
+        # выполняется явно: /monochrome или python -m bot.scripts.sync_monochrome.
+        scanner_service = ScannerService(
+            source, storage, monochrome_catalog=storage
+        )
+        monochrome_syncer = MonochromeSyncer(storage)
         notifications = None
         try:
             interval = float(os.getenv("CHECK_INTERVAL_SECONDS") or "60")
@@ -237,6 +244,7 @@ def main() -> int:
             notification_service=notifications,
             mini_app_url=mini_app_url,
             scanner_service=scanner_service,
+            monochrome_syncer=monochrome_syncer,
         )
 
         try:

@@ -64,9 +64,19 @@
       <!-- Находки на PORTALS -->
       <section id="screen-scan" class="screen" aria-labelledby="screen-title">
         <div class="card-block scan-controls">
-          <label class="field">Коллекция
-            <input id="scan-collection" type="text" list="collection-list" placeholder="например, Xmas Stocking" autocomplete="off" spellcheck="false">
-          </label>
+          <div class="field">
+            <span>Коллекции (до 10)</span>
+            <div id="scan-selected-chips" class="chips scan-chips" aria-label="Выбранные коллекции для скана"></div>
+            <div class="autocomplete">
+              <input id="scan-collection" type="text" placeholder="Начните вводить название, например, Xmas Stocking" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="false" aria-controls="scan-suggestions" aria-autocomplete="list">
+              <div id="scan-suggestions" class="suggestions hidden" role="listbox" aria-label="Подсказки коллекций"></div>
+            </div>
+            <div class="row between scan-collection-row">
+              <span id="scan-collections-count" class="muted small">0 из 10</span>
+              <button id="scan-clear-collections" class="btn ghost small" type="button">Очистить</button>
+            </div>
+            <p class="muted small">Выбирайте подсказку тапом или с клавиатуры: ArrowDown, ArrowUp, Enter; Escape — закрыть подсказки.</p>
+          </div>
           <label class="field">Маркет
             <select id="scan-market">
               <option value="PORTALS" selected>PORTALS</option>
@@ -88,11 +98,24 @@
             <input id="scan-discount" type="text" inputmode="decimal" placeholder="например, 15" autocomplete="off" spellcheck="false">
           </label>
           <label class="toggle-row"><input id="scan-save" type="checkbox"> Сохранить как правило для уведомлений</label>
-          <button id="scan-run" class="btn primary block" type="button">Сканировать</button>
+          <div class="row scan-actions">
+            <button id="scan-run" class="btn primary" type="button">Сканировать</button>
+            <button id="scan-monochrome-run" class="btn mono-btn" type="button">Монохром</button>
+          </div>
         </div>
         <div id="scan-notes" class="notes"></div>
+        <div class="row between mono-filter-row">
+          <label class="field mono-filter-field">Показывать монохром
+            <select id="scan-mono-filter">
+              <option value="all" selected>Все</option>
+              <option value="curated">Только @gifts_monochrome</option>
+              <option value="color">Только по цвету</option>
+            </select>
+          </label>
+          <span id="scan-mono-visible" class="muted small"></span>
+        </div>
         <div id="scan-results" class="grid" aria-live="polite"></div>
-        <p class="scope" id="scan-scope">Заявки на покупку (bid-orders) в Thermos недоступны для PORTALS — ориентир идёт на floor модели/фона/коллекции и следующий похожий лот на PORTALS. Невыставленные свежие улучшения (как в Gift Check AI) через открытый Thermos API недоступны. Цвет модели оценивается приближённо по иконке и не гарантирует визуальный «монохром» на 100%.</p>
+        <p class="scope" id="scan-scope">Заявки на покупку (bid-orders) в Thermos недоступны для PORTALS — ориентир идёт на floor модели/фона/коллекции и следующий похожий лот на PORTALS. Невыставленные свежие улучшения (как в Gift Check AI) через открытый Thermos API недоступны. Цвет модели оценивается приближённо по иконке и не гарантирует визуальный «монохром» на 100%. Пары из канала @gifts_monochrome — ручная подборка; цены канала (часто GRAM) не используются как цены в TON, настоящие цены и floor берутся из Thermos.</p>
       </section>
 
       <!-- Статус -->

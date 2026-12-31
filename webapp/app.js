@@ -12,7 +12,7 @@
   const PERCENT_RE = /^\d+([.,]\d+)?$/;
   const MARKETS = ["MRKT", "TONNEL", "GETGEMS", "PORTALS", "THERMOS", "THERMOS_ONCHAIN"];
   const SCREENS = { search: "Поиск", compare: "Сравнение", filters: "Фильтры", scan: "Находки", status: "Статус" };
-  const SCAN_LIMITATIONS = "Заявки на покупку (bid-orders) в Thermos недоступны для PORTALS — ориентир идёт на floor модели/фона/коллекции и следующий похожий лот на PORTALS. Невыставленные свежие улучшения (как в Gift Check AI) через открытый Thermos API недоступны. Цвет модели оценивается приближённо по иконке и не гарантирует визуальный «монохром» на 100%.";
+  const SCAN_LIMITATIONS = "Заявки на покупку (bid-orders) в Thermos недоступны для PORTALS — ориентир идёт на floor модели/фона/коллекции и следующий похожий лот на PORTALS. Невыставленные свежие улучшения (как в Gift Check AI) через открытый Thermos API недоступны. Цвет модели оценивается приближённо по иконке и не гарантирует визуальный «монохром» на 100%. Пары из канала @gifts_monochrome — ручная подборка; цены канала (часто GRAM) не используются как цены в TON, настоящие цены и floor берутся из Thermos.";
   const SCOPE_NOTE = "Цены выставления до вычета комиссий. История продаж не учтена. Данные могут быть из кэша. Ссылки только на t.me/nft.";
   const ERROR_CATEGORY = {
     source: "ошибка источника Thermos (следующая проверка повторит попытку)",
@@ -23,6 +23,12 @@
   const state = {
     collection: "", model: "", backdrop: "", symbol: "",
     priceMin: "", priceMax: "", market: "", paused: false,
+  };
+  // Вкладка «Находки»: мультивыбор коллекций (до 10), все названия для
+  // подсказок, последний результат и выбранный фильтр показа монохрома.
+  const SCAN_MAX_COLLECTIONS = 10;
+  const scanState = {
+    collections: [], names: [], hits: [], monoFilter: "all", loading: false,
   };
 
   // -- запуск: параметры Telegram из фрагмента адреса ---------------------------
@@ -600,6 +606,53 @@
     return "badge gem-dark";
   }
 
+  function monoSourceLine(hit) {
+    const source = hit.monochrome_source;
+    const seen = hit.curated_seen_count || (hit.monochrome_combo && hit.monochrome_combo.seen_count) || 0;
+    if (source === "curated_monochrome" || hit.curated_monochrome === true) {
+      const suffix = seen > 1 ? " · пара встречалась " + seen + " раз" : "";
+      return h("div", { class: "mono-source curated", text: "Монохром: @gifts_monochrome (ручная подборка)" + suffix });
+    }
+    if (source === "color_match" || hit.color_match_monochrome === true || hit.monochrome === true) {
+      return h("div", { class: "mono-source", text: "Монохром: цвет иконки (приближённо)" });
+    }
+    if (source === "fallback" || hit.monochrome_fallback === true) {
+      return h("div", { class: "mono-source", text: "Монохром-кандидат: цвет иконки не проверен (приближённо)" });
+    }
+    return null;
+  }
+
+  function monoFilterMatches(hit, filter) {
+    if (filter === "curated") {
+      return hit.monochrome_source === "curated_monochrome" || hit.curated_monochrome === true;
+    }
+    if (filter === "color") {
+      return hit.monochrome_source === "color_match";
+    }
+    return true;
+  }
+
+  function applyMonoFilter() {
+    const results = $("scan-results");
+    const visible = scanState.hits.filter((hit) => monoFilterMatches(hit, scanState.monoFilter));
+    const counter = $("scan-mono-visible");
+    if (counter) {
+      counter.textContent = scanState.hits.length
+        ? "Показано " + visible.length + " из " + scanState.hits.length
+        : "";
+    }
+    if (!scanState.hits.length) return;
+    if (!visible.length) {
+      const label = scanState.monoFilter === "curated" ? "@gifts_monochrome" : "цвету иконки";
+      results.replaceChildren(emptyState(
+        "По этому фильтру ничего нет",
+        "В последнем скане нет находок с монохромом по " + label + ". Выберите «Все», чтобы увидеть остальные.",
+      ));
+      return;
+    }
+    results.replaceChildren(...visible.map(scanCard));
+  }
+
   function scanCard(hit) {
     const title = hit.collection + (hit.number !== null && hit.number !== undefined ? " #" + hit.number : "");
     const sub = [hit.model, hit.backdrop, hit.symbol].filter(Boolean).join(" · ") || "атрибуты не указаны";
@@ -628,22 +681,221 @@
       h("div", { class: "price" }, hit.price_ton, h("small", { text: "TON" })),
     ];
     if (floorParts.length) children.push(h("div", { class: "scan-floors", text: floorParts.join(" · ") }));
+    const monoLine = monoSourceLine(hit);
+    if (monoLine) children.push(monoLine);
     children.push(action);
     return h("article", { class: "card" }, children);
   }
 
-  async function runScan() {
+  // -- мультивыбор коллекций для «Находок» -------------------------------------------
+  function normalizeCollectionKey(text) {
+    return String(text || "")
+      .replace(/[’‘]/g, "'")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+  }
+
+  function cleanCollectionName(text) {
+    return String(text || "").replace(/\s+/g, " ").trim();
+  }
+
+  function renderScanChips() {
+    const box = $("scan-selected-chips");
+    if (!box) return;
+    if (!scanState.collections.length) {
+      box.replaceChildren(h("span", { class: "chip-empty", text: "Коллекции не выбраны — начните вводить название в поле ниже." }));
+    } else {
+      box.replaceChildren(...scanState.collections.map((name) => h(
+        "span", { class: "chip scan-chip" },
+        h("span", { text: name }),
+        h("button", {
+          class: "chip-remove", type: "button", text: "×",
+          "aria-label": "Убрать коллекцию «" + name + "»",
+          on: { click: () => removeScanCollection(name) },
+        }),
+      )));
+    }
+    const counter = $("scan-collections-count");
+    if (counter) counter.textContent = scanState.collections.length + " из " + SCAN_MAX_COLLECTIONS;
+    const clear = $("scan-clear-collections");
+    if (clear) clear.disabled = !scanState.collections.length;
+  }
+
+  function addScanCollection(name) {
+    const cleaned = cleanCollectionName(name);
+    if (!cleaned) return false;
+    if (scanState.collections.length >= SCAN_MAX_COLLECTIONS) {
+      toast("Максимум " + SCAN_MAX_COLLECTIONS + " коллекций за одно сканирование");
+      return false;
+    }
+    const key = normalizeCollectionKey(cleaned);
+    if (scanState.collections.some((item) => normalizeCollectionKey(item) === key)) {
+      toast("Коллекция уже выбрана");
+      return false;
+    }
+    scanState.collections.push(cleaned);
+    renderScanChips();
+    return true;
+  }
+
+  function removeScanCollection(name) {
+    const key = normalizeCollectionKey(name);
+    scanState.collections = scanState.collections.filter(
+      (item) => normalizeCollectionKey(item) !== key,
+    );
+    renderScanChips();
+  }
+
+  function filterScanSuggestions(query) {
+    const q = normalizeCollectionKey(query);
+    const selected = new Set(scanState.collections.map(normalizeCollectionKey));
+    const available = scanState.names.filter(
+      (name) => !selected.has(normalizeCollectionKey(name)),
+    );
+    if (!q) return available.slice(0, 10);
+    const prefix = [];
+    const contains = [];
+    for (const name of available) {
+      const key = normalizeCollectionKey(name);
+      if (key.startsWith(q)) prefix.push(name);
+      else if (key.includes(q)) contains.push(name);
+    }
+    return prefix.concat(contains).slice(0, 10);
+  }
+
+  let suggestionActive = -1;
+  let suggestionItems = [];
+
+  function hideSuggestions() {
+    const box = $("scan-suggestions");
+    const input = $("scan-collection");
+    if (box) box.classList.add("hidden");
+    if (input) input.setAttribute("aria-expanded", "false");
+    suggestionActive = -1;
+  }
+
+  function renderSuggestions() {
+    const box = $("scan-suggestions");
+    const input = $("scan-collection");
+    if (!box || !input) return;
+    suggestionItems = filterScanSuggestions(input.value);
+    if (!suggestionItems.length) {
+      const label = input.value.trim() ? "Ничего не найдено" : "Начните вводить название коллекции";
+      box.replaceChildren(h("div", { class: "suggestion-empty", text: label }));
+      box.classList.remove("hidden");
+      input.setAttribute("aria-expanded", "true");
+      suggestionActive = -1;
+      return;
+    }
+    if (suggestionActive < 0 || suggestionActive >= suggestionItems.length) suggestionActive = -1;
+    box.replaceChildren(...suggestionItems.map((name, index) => h(
+      "div", {
+        class: "suggestion" + (index === suggestionActive ? " active" : ""),
+        id: "scan-suggestion-" + index,
+        role: "option",
+        "aria-selected": index === suggestionActive ? "true" : "false",
+        text: name,
+        on: {
+          pointerdown: (event) => {
+            event.preventDefault();
+            pickSuggestion(name);
+          },
+        },
+      },
+    )));
+    box.classList.remove("hidden");
+    input.setAttribute("aria-expanded", "true");
+    if (suggestionActive >= 0) input.setAttribute("aria-activedescendant", "scan-suggestion-" + suggestionActive);
+    else input.removeAttribute("aria-activedescendant");
+  }
+
+  function pickSuggestion(name) {
+    if (addScanCollection(name)) {
+      const input = $("scan-collection");
+      if (input) input.value = "";
+      hideSuggestions();
+      renderSuggestions();
+      if (input) input.focus();
+    }
+  }
+
+  function tryAddTypedCollection() {
+    const input = $("scan-collection");
+    if (!input) return false;
+    const typed = cleanCollectionName(input.value);
+    if (!typed) return false;
+    const exact = scanState.names.find(
+      (name) => normalizeCollectionKey(name) === normalizeCollectionKey(typed),
+    );
+    if (exact) {
+      input.value = "";
+      hideSuggestions();
+      return addScanCollection(exact);
+    }
+    if (scanState.collections.some(
+      (name) => normalizeCollectionKey(name) === normalizeCollectionKey(typed),
+    )) {
+      toast("Коллекция уже выбрана");
+      return false;
+    }
+    toast("Выберите коллекцию из подсказок или допишите название полностью");
+    return false;
+  }
+
+  function bindScanAutocomplete() {
+    const input = $("scan-collection");
+    if (!input) return;
+    input.addEventListener("input", () => {
+      suggestionActive = -1;
+      renderSuggestions();
+    });
+    input.addEventListener("focus", () => {
+      suggestionActive = -1;
+      renderSuggestions();
+    });
+    input.addEventListener("blur", () => hideSuggestions());
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        suggestionItems = filterScanSuggestions(input.value);
+        if (!suggestionItems.length) { renderSuggestions(); return; }
+        if (event.key === "ArrowDown") {
+          suggestionActive = suggestionActive + 1 >= suggestionItems.length ? 0 : suggestionActive + 1;
+        } else {
+          suggestionActive = suggestionActive - 1 < 0 ? suggestionItems.length - 1 : suggestionActive - 1;
+        }
+        renderSuggestions();
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        if (suggestionActive >= 0 && suggestionItems[suggestionActive]) {
+          pickSuggestion(suggestionItems[suggestionActive]);
+        } else if (!tryAddTypedCollection()) {
+          renderSuggestions();
+        }
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        hideSuggestions();
+      }
+    });
+  }
+
+  async function runScan(forceMonochrome) {
     const results = $("scan-results");
     const notes = $("scan-notes");
-    const button = $("scan-run");
-    const collection = $("scan-collection").value.trim();
-    if (!collection) { toast("Укажите коллекцию"); return; }
+    const scanButton = $("scan-run");
+    const monoButton = $("scan-monochrome-run");
+    if (!scanState.collections.length) tryAddTypedCollection();
+    if (!scanState.collections.length) { toast("Укажите хотя бы одну коллекцию"); return; }
     const maxPriceRaw = $("scan-max-price").value.trim();
     const discountRaw = $("scan-discount").value.trim();
     if (maxPriceRaw && !TON_RE.test(maxPriceRaw)) { toast("Макс. цена: число в TON, например 10"); return; }
     if (discountRaw && !PERCENT_RE.test(discountRaw)) { toast("Скидка: число процентов, например 15"); return; }
-    const body = { collection: collection, marketplace: $("scan-market").value || "PORTALS" };
-    if ($("scan-monochrome").checked) body.require_monochrome = true;
+    const body = {
+      collections: scanState.collections.slice(),
+      marketplace: $("scan-market").value || "PORTALS",
+    };
+    if (forceMonochrome || $("scan-monochrome").checked) body.require_monochrome = true;
     if ($("scan-rare").checked) body.require_rare_model = true;
     if ($("scan-number").checked) body.require_nice_number = true;
     if ($("scan-dark").checked) body.require_dark_backdrop = true;
@@ -652,27 +904,45 @@
     if ($("scan-save").checked) body.save_rule = true;
     $("scan-scope").textContent = SCAN_LIMITATIONS;
     notes.replaceChildren();
+    scanState.hits = [];
+    const counter = $("scan-mono-visible");
+    if (counter) counter.textContent = "";
     results.replaceChildren(...skeletons(4));
-    button.disabled = true;
+    scanState.loading = true;
+    scanButton.disabled = true;
+    if (monoButton) monoButton.disabled = true;
     try {
       const data = await api("/api/scan", { method: "POST", body: body });
-      const noteNodes = [h("p", { text: "Находок: " + data.count + " (просмотрено " + data.viewed + ", уникальных " + data.unique + ")." })];
+      const noteNodes = [h("p", {
+        text: "Находок: " + data.count + " (просмотрено " + data.viewed + ", уникальных " + data.unique + ").",
+      })];
+      for (const note of data.notes || []) noteNodes.push(h("p", { class: "warn", text: note }));
+      if (data.collections && data.collections.length > 1) {
+        noteNodes.push(h("p", { text: "Просканировано коллекций: " + data.collections.join(", ") + "." }));
+      }
       for (const limitation of data.limitations || []) noteNodes.push(h("p", { text: limitation }));
       notes.replaceChildren(...noteNodes);
       if (data.disclaimer) $("scan-scope").textContent = data.disclaimer + ". " + SCAN_LIMITATIONS;
-      if (!data.lots.length) {
+      scanState.hits = Array.isArray(data.lots) ? data.lots : [];
+      if (!scanState.hits.length) {
         results.replaceChildren(emptyState("Находок нет", "Ослабьте условия: уберите обязательные признаки или поднимите цену."));
       } else {
-        results.replaceChildren(...data.lots.map(scanCard));
+        applyMonoFilter();
       }
-      if (data.saved_rule_id !== null && data.saved_rule_id !== undefined) {
+      const savedIds = Array.isArray(data.saved_rule_ids) ? data.saved_rule_ids : [];
+      if (savedIds.length > 1) {
+        toast("Правила сохранены: " + savedIds.length + " шт.");
+      } else if (data.saved_rule_id !== null && data.saved_rule_id !== undefined) {
         toast("Правило сохранено: ID=" + data.saved_rule_id);
       }
     } catch (error) {
+      scanState.hits = [];
       results.replaceChildren(emptyState("Скан не выполнен", error.message));
       toast(error.message);
     } finally {
-      button.disabled = false;
+      scanState.loading = false;
+      scanButton.disabled = false;
+      if (monoButton) monoButton.disabled = false;
     }
   }
 
@@ -726,8 +996,10 @@
     if (name === "filters") loadFilters();
     if (name === "scan") {
       $("scan-scope").textContent = SCAN_LIMITATIONS;
-      const input = $("scan-collection");
-      if (!input.value.trim() && state.collection) input.value = state.collection;
+      if (!scanState.collections.length && state.collection) {
+        addScanCollection(state.collection);
+      }
+      renderScanChips();
     }
     if (name === "status") loadStatus();
   }
@@ -735,7 +1007,11 @@
   async function loadCollections() {
     try {
       const data = await api("/api/collections");
-      fillDatalist("collection-list", data.collections.map((item) => item.name));
+      const items = Array.isArray(data.collections) ? data.collections : [];
+      scanState.names = items
+        .map((item) => (item && typeof item.name === "string" ? item.name : ""))
+        .filter((name) => name.trim());
+      fillDatalist("collection-list", scanState.names);
     } catch (error) {
       toast(error.message);
     }
@@ -754,7 +1030,17 @@
     $("compare-refresh").addEventListener("click", runCompare);
     $("add-filter").addEventListener("click", openFilterSheet);
     $("check-now").addEventListener("click", runManualCheck);
-    $("scan-run").addEventListener("click", runScan);
+    $("scan-run").addEventListener("click", () => runScan(false));
+    $("scan-monochrome-run").addEventListener("click", () => runScan(true));
+    $("scan-clear-collections").addEventListener("click", () => {
+      scanState.collections = [];
+      renderScanChips();
+    });
+    $("scan-mono-filter").addEventListener("change", (event) => {
+      scanState.monoFilter = event.target.value || "all";
+      applyMonoFilter();
+    });
+    bindScanAutocomplete();
     $("toggle-pause").addEventListener("click", togglePause);
   }
 
@@ -768,6 +1054,7 @@
     $("app").classList.remove("hidden");
     bindEvents();
     renderChips();
+    renderScanChips();
     loadCollections();
     showTab("search");
     runSearch();

@@ -136,6 +136,50 @@ def test_session_storage_is_guarded_by_try_catch():
         assert "try {" in window, f"{call} вне try/catch"
 
 
+def test_scan_screen_has_multiselect_autocomplete_and_mono_button():
+    text = (WEBAPP / "index.html").read_text(encoding="utf-8")
+    js = (WEBAPP / "app.js").read_text(encoding="utf-8")
+
+    # Мультивыбор: чипы, очистка, счётчик, кастомные подсказки (без datalist).
+    for element_id in (
+        'id="scan-selected-chips"',
+        'id="scan-clear-collections"',
+        'id="scan-collections-count"',
+        'id="scan-suggestions"',
+        'id="scan-collection"',
+    ):
+        assert element_id in text, element_id
+    scan_input = re.search(r'id="scan-collection"[^>]*>', text)
+    assert scan_input is not None
+    assert "list=" not in scan_input.group(0)
+    assert ">Очистить<" in text
+
+    # Кнопка «Монохром» и переключатель показа монохрома.
+    assert 'id="scan-monochrome-run"' in text
+    assert ">Монохром<" in text
+    assert 'id="scan-mono-filter"' in text
+    assert '<option value="all" selected>Все</option>' in text
+    assert '<option value="curated">Только @gifts_monochrome</option>' in text
+    assert '<option value="color">Только по цвету</option>' in text
+
+    # Логика на чистом JS: лимит 10, клавиатура, пустая выдача, collections-массив.
+    for needle in (
+        "SCAN_MAX_COLLECTIONS = 10",
+        "collections: scanState.collections.slice()",
+        "ArrowDown",
+        "ArrowUp",
+        "Escape",
+        "Ничего не найдено",
+        "require_monochrome",
+        "@gifts_monochrome (ручная подборка)",
+        "цвет иконки (приближённо)",
+        "curated_monochrome",
+        "color_match",
+    ):
+        assert needle in js, needle
+    assert "inner" + "HTML" not in js
+
+
 def test_no_third_party_telegram_script_is_loaded():
     # Строгая CSP (script-src 'self'): сторонний telegram-web-app.js не подключаем.
     text = (WEBAPP / "index.html").read_text(encoding="utf-8")

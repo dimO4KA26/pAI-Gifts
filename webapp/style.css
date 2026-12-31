@@ -149,6 +149,36 @@ body { min-height: 100vh; }
 .badge.gem-dark { background: #e5e7eb; color: #111827; }
 .badge.gem-floor { background: #dcfce7; color: #166534; }
 .scan-floors { font-size: 12px; color: var(--hint); overflow-wrap: anywhere; }
+/* -- мультивыбор коллекций и подсказки на «Находках» -- */
+.scan-chips { margin: 0; }
+.scan-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; }
+.scan-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip-remove {
+  appearance: none; border: 0; border-radius: 999px; width: 20px; height: 20px; flex: none;
+  background: transparent; color: var(--hint); font: inherit; font-weight: 700; line-height: 1; cursor: pointer;
+}
+.chip-remove:active { transform: scale(0.92); }
+.scan-collection-row { margin: 2px 0 0; }
+.autocomplete { position: relative; }
+.suggestions {
+  position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 15;
+  background: var(--surface); border: 1px solid var(--surface-2); border-radius: 12px;
+  box-shadow: var(--shadow); max-height: 240px; overflow: auto; padding: 4px;
+}
+.suggestion { padding: 9px 10px; border-radius: 8px; font-size: 14px; color: var(--text); cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.suggestion.active { background: var(--surface-2); }
+.suggestion-empty { padding: 9px 10px; font-size: 13px; color: var(--hint); }
+.scan-actions .btn { flex: 1; }
+.btn.mono-btn { background: #111827; color: #fff; }
+@media (prefers-color-scheme: dark) { .btn.mono-btn { background: #e5e7eb; color: #111827; } }
+.mono-filter-row { align-items: flex-end; }
+.mono-filter-field { margin: 0; flex: 1; min-width: 190px; }
+.mono-source { font-size: 12px; font-weight: 700; color: #92400e; overflow-wrap: anywhere; }
+.mono-source.curated { color: #1e40af; }
+@media (prefers-color-scheme: dark) {
+  .mono-source { color: #fbbf24; }
+  .mono-source.curated { color: #93c5fd; }
+}
 .status-row { display: flex; justify-content: space-between; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--surface-2); font-size: 14px; }
 .status-row:last-child { border-bottom: 0; }
 .status-row span:first-child { color: var(--hint); }
