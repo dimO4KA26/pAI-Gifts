@@ -146,6 +146,7 @@ def main() -> int:
     from bot.services.notification_service import NotificationService, NotificationSettings
     from bot.services.gift_service import GiftService
     from bot.services.message_router import MessageRouter
+    from bot.services.scanner_service import ScannerService
     from bot.sources.thermos import ThermosSource
     from bot.storage.database import FilterStorage
     from bot.telegram.app import run_bot
@@ -183,6 +184,7 @@ def main() -> int:
                 "в режиме настройки (на /start покажет ваш ID)."
             )
         filter_service = FilterService(source, storage)
+        scanner_service = ScannerService(source, storage)
         notifications = None
         try:
             interval = float(os.getenv("CHECK_INTERVAL_SECONDS") or "60")
@@ -199,6 +201,7 @@ def main() -> int:
                 notifications = NotificationService(
                     source, storage, None, settings=NotificationSettings(interval, max_hour),
                     owner_id=access.owner_id,
+                    scanner=scanner_service,
                 )
         gift_service = GiftService(source)
         mini_app_url: Optional[str] = None
@@ -223,6 +226,7 @@ def main() -> int:
                     filters=filter_service,
                     storage=storage,
                     notifications=notifications,
+                    scanner=scanner_service,
                 ),
             )
             mini_app_url = url
@@ -232,6 +236,7 @@ def main() -> int:
             filter_service=filter_service,
             notification_service=notifications,
             mini_app_url=mini_app_url,
+            scanner_service=scanner_service,
         )
 
         try:

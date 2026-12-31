@@ -8,6 +8,13 @@
 — ``filters``: id, collection (обязательно), model, backdrop,
   max_price_nano (целые нанотоны или NULL), min_diff_percent (строка с точным
   Decimal, по умолчанию «10»), created_at;
+— ``model_colors``: кэш доминирующего цвета модели (collection + model —
+  целые r/g/b 0..255), чтобы сканер PORTALS не скачивал картинку модели
+  повторно при каждом скане;
+— ``scan_rules``: сохранённые правила сканера находок PORTALS (коллекция,
+  максимум цены в целых нанотонах, требуемые признаки монохром/редкая
+  модель/красивый номер/тёмный фон, минимальная скидка от floor модели
+  точным Decimal-строкой, enabled/initialized);
 — ``seen_lots``: уже замеченные события (лоты). Ключ повтора —
   marketplace + external_id + price_nano (PRIMARY KEY): тот же лот с той же
   ценой повторно не проходит отбор. filter_id здесь — только запись о том,
@@ -81,6 +88,34 @@ class SavedFilter:
         return _percent_to_storage_text(self.min_diff_percent)
 
 
+@dataclass(frozen=True)
+class SavedScanRule:
+    """Сохранённое правило сканера находок PORTALS (строка таблицы scan_rules).
+
+    Цены — целые нанотоны (int или None); min_discount_model_pct — точный
+    Decimal (в базе строкой) или None, если скидку от floor модели не требуют.
+    """
+
+    id: int
+    collection: str
+    max_price_nano: Optional[int] = None
+    require_monochrome: bool = False
+    require_rare_model: bool = False
+    require_nice_number: bool = False
+    require_dark_backdrop: bool = False
+    min_discount_model_pct: Optional[Decimal] = None
+    enabled: bool = True
+    initialized: bool = False
+    created_at: str = ""
+
+    @property
+    def min_discount_model_pct_text(self) -> Optional[str]:
+        """Процент скидки как короткая строка («15», «12.5») или None."""
+        if self.min_discount_model_pct is None:
+            return None
+        return _percent_to_storage_text(self.min_discount_model_pct)
+
+
 def _now_text() -> str:
     """Текущее время в UTC одной строкой ISO (для created_at/seen_at)."""
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -107,6 +142,40 @@ def _to_decimal_percent(value: Union[Decimal, int, str]) -> Decimal:
             f"получено «{value}»"
         )
     return percent
+
+
+def _to_decimal_discount(value: Union[Decimal, int, str]) -> Decimal:
+    """Привести минимальную скидку от floor к Decimal: диапазон [0, 99]."""
+    if isinstance(value, bool):
+        raise ValueError("скидку от floor нужно указать числом, получено «да/нет»")
+    try:
+        percent = value if isinstance(value, Decimal) else Decimal(str(value))
+    except InvalidOperation:
+        raise ValueError(f"скидка от floor не похожа на число: {value!r}") from None
+    if not percent.is_finite():
+        raise ValueError("скидка от floor должна быть конечным числом")
+    if percent < 0 or percent > _MAX_DIFF_PERCENT:
+        raise ValueError(
+            "скидка от floor должна быть от 0 до 99 процентов, "
+            f"получено «{value}»"
+        )
+    return percent
+
+
+def _validate_rgb_triple(value) -> tuple[int, int, int]:
+    """Цвета модели: ровно три целых канала 0..255 (не bool, без float)."""
+    if isinstance(value, (str, bytes)) or not isinstance(value, (tuple, list)):
+        raise ValueError("цвет должен быть кортежем (r, g, b) целых чисел 0..255")
+    if len(value) != 3:
+        raise ValueError("цвет должен быть кортежем (r, g, b) целых чисел 0..255")
+    channels: list[int] = []
+    for channel in value:
+        if isinstance(channel, bool) or not isinstance(channel, int):
+            raise ValueError("каналы цвета должны быть целыми числами 0..255")
+        if not 0 <= channel <= 255:
+            raise ValueError("каналы цвета должны быть целыми числами 0..255")
+        channels.append(channel)
+    return channels[0], channels[1], channels[2]
 
 
 def _clean_optional_text(value: Optional[str]) -> Optional[str]:
@@ -177,6 +246,34 @@ CREATE TABLE IF NOT EXISTS seen_lots (
 )
 """
 
+_CREATE_MODEL_COLORS_SQL = """
+CREATE TABLE IF NOT EXISTS model_colors (
+    collection TEXT NOT NULL,
+    model TEXT NOT NULL,
+    r INTEGER NOT NULL,
+    g INTEGER NOT NULL,
+    b INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (collection, model)
+)
+"""
+
+_CREATE_SCAN_RULES_SQL = """
+CREATE TABLE IF NOT EXISTS scan_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    collection TEXT NOT NULL,
+    max_price_nano INTEGER,
+    require_monochrome INTEGER NOT NULL DEFAULT 0,
+    require_rare_model INTEGER NOT NULL DEFAULT 0,
+    require_nice_number INTEGER NOT NULL DEFAULT 0,
+    require_dark_backdrop INTEGER NOT NULL DEFAULT 0,
+    min_discount_model_pct TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    initialized INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+)
+"""
+
 _CREATE_SENT_SQL = """
 CREATE TABLE IF NOT EXISTS sent_notifications (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -218,6 +315,8 @@ class FilterStorage:
                 self._connection.execute(_CREATE_FILTERS_SQL)
                 self._connection.execute(_CREATE_SEEN_SQL)
                 self._connection.execute(_CREATE_SENT_SQL)
+                self._connection.execute(_CREATE_MODEL_COLORS_SQL)
+                self._connection.execute(_CREATE_SCAN_RULES_SQL)
                 columns = {
                     row["name"]
                     for row in self._connection.execute("PRAGMA table_info(filters)")
@@ -579,7 +678,247 @@ class FilterStorage:
             ).fetchone()
         return int(row["n"])
 
+    # -- кэш цветов моделей ---------------------------------------------------------
+
+    def get_cached_model_color(
+        self, collection: str, model: str
+    ) -> Optional[tuple[int, int, int]]:
+        """Доминирующий цвет модели из кэша или None (сравнение без регистра)."""
+        clean_collection = (collection or "").strip()
+        clean_model = (model or "").strip()
+        if not clean_collection or not clean_model:
+            return None
+        with self._lock:
+            connection = self._ensure_open()
+            row = connection.execute(
+                "SELECT r, g, b FROM model_colors"
+                " WHERE collection = ? COLLATE NOCASE AND model = ? COLLATE NOCASE",
+                (clean_collection, clean_model),
+            ).fetchone()
+        if row is None:
+            return None
+        return int(row["r"]), int(row["g"]), int(row["b"])
+
+    def set_cached_model_color(
+        self, collection: str, model: str, rgb: tuple[int, int, int]
+    ) -> tuple[int, int, int]:
+        """Сохранить (или обновить) доминирующий цвет модели в кэше."""
+        if not isinstance(collection, str) or not collection.strip():
+            raise ValueError("коллекция обязательна для кэша цвета модели")
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("модель обязательна для кэша цвета модели")
+        clean_collection = collection.strip()
+        clean_model = model.strip()
+        r, g, b = _validate_rgb_triple(rgb)
+        with self._lock:
+            connection = self._ensure_open()
+            with connection:
+                connection.execute(
+                    "INSERT INTO model_colors (collection, model, r, g, b, updated_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?)"
+                    " ON CONFLICT(collection, model) DO UPDATE SET"
+                    " r = excluded.r, g = excluded.g, b = excluded.b,"
+                    " updated_at = excluded.updated_at",
+                    (clean_collection, clean_model, r, g, b, _now_text()),
+                )
+        return r, g, b
+
+    def count_model_colors(self) -> int:
+        """Сколько моделей уже лежит в кэше цветов."""
+        with self._lock:
+            connection = self._ensure_open()
+            row = connection.execute(
+                "SELECT COUNT(*) AS n FROM model_colors"
+            ).fetchone()
+        return int(row["n"])
+
+    # -- правила сканера PORTALS ----------------------------------------------------
+
+    def add_scan_rule(
+        self,
+        collection: str,
+        *,
+        max_price_nano: Optional[int] = None,
+        require_monochrome: bool = False,
+        require_rare_model: bool = False,
+        require_nice_number: bool = False,
+        require_dark_backdrop: bool = False,
+        min_discount_model_pct: Union[Decimal, int, str, None] = None,
+        enabled: bool = True,
+    ) -> SavedScanRule:
+        """Сохранить правило сканера и вернуть его с id и created_at."""
+        if not isinstance(collection, str) or not collection.strip():
+            raise ValueError("коллекция правила сканера обязательна и не должна быть пустой")
+        clean_collection = collection.strip()
+        clean_price = _validate_price_nano(max_price_nano)
+        for flag_name, flag_value in (
+            ("require_monochrome", require_monochrome),
+            ("require_rare_model", require_rare_model),
+            ("require_nice_number", require_nice_number),
+            ("require_dark_backdrop", require_dark_backdrop),
+            ("enabled", enabled),
+        ):
+            if not isinstance(flag_value, bool):
+                raise ValueError(f"{flag_name} должно быть логическим значением")
+        discount = (
+            None
+            if min_discount_model_pct is None
+            else _to_decimal_discount(min_discount_model_pct)
+        )
+        created_at = _now_text()
+        with self._lock:
+            connection = self._ensure_open()
+            with connection:
+                cursor = connection.execute(
+                    "INSERT INTO scan_rules"
+                    " (collection, max_price_nano, require_monochrome,"
+                    "  require_rare_model, require_nice_number, require_dark_backdrop,"
+                    "  min_discount_model_pct, enabled, initialized, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+                    (
+                        clean_collection,
+                        clean_price,
+                        int(require_monochrome),
+                        int(require_rare_model),
+                        int(require_nice_number),
+                        int(require_dark_backdrop),
+                        None
+                        if discount is None
+                        else _percent_to_storage_text(discount),
+                        int(enabled),
+                        created_at,
+                    ),
+                )
+                rule_id = int(cursor.lastrowid)
+        return SavedScanRule(
+            id=rule_id,
+            collection=clean_collection,
+            max_price_nano=clean_price,
+            require_monochrome=require_monochrome,
+            require_rare_model=require_rare_model,
+            require_nice_number=require_nice_number,
+            require_dark_backdrop=require_dark_backdrop,
+            min_discount_model_pct=discount,
+            enabled=enabled,
+            initialized=False,
+            created_at=created_at,
+        )
+
+    def list_scan_rules(self, *, enabled_only: bool = False) -> list[SavedScanRule]:
+        """Все правила сканера по возрастанию id (или только включённые)."""
+        with self._lock:
+            connection = self._ensure_open()
+            if enabled_only:
+                rows = connection.execute(
+                    "SELECT * FROM scan_rules WHERE enabled = 1 ORDER BY id ASC"
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM scan_rules ORDER BY id ASC"
+                ).fetchall()
+        return [self._row_to_scan_rule(row) for row in rows]
+
+    def get_scan_rule(self, rule_id: int) -> Optional[SavedScanRule]:
+        """Одно правило сканера по id или None, если такого нет."""
+        clean_id = _validate_sqlite_integer(rule_id, "scan_rule_id")
+        with self._lock:
+            connection = self._ensure_open()
+            row = connection.execute(
+                "SELECT * FROM scan_rules WHERE id = ?", (clean_id,)
+            ).fetchone()
+        return self._row_to_scan_rule(row) if row is not None else None
+
+    def delete_scan_rule(self, rule_id: int) -> bool:
+        """Удалить правило сканера по id. True — удалено, False — не было."""
+        clean_id = _validate_sqlite_integer(rule_id, "scan_rule_id")
+        with self._lock:
+            connection = self._ensure_open()
+            with connection:
+                cursor = connection.execute(
+                    "DELETE FROM scan_rules WHERE id = ?", (clean_id,)
+                )
+                return cursor.rowcount > 0
+
+    def set_scan_rule_enabled(self, rule_id: int, enabled: bool) -> bool:
+        """Включить/выключить правило. False — такого правила нет."""
+        clean_id = _validate_sqlite_integer(rule_id, "scan_rule_id")
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled должно быть логическим значением")
+        with self._lock:
+            connection = self._ensure_open()
+            with connection:
+                cursor = connection.execute(
+                    "UPDATE scan_rules SET enabled = ? WHERE id = ?",
+                    (int(enabled), clean_id),
+                )
+                return cursor.rowcount > 0
+
+    def count_scan_rules(self) -> int:
+        """Сколько правил сканера сохранено."""
+        with self._lock:
+            connection = self._ensure_open()
+            row = connection.execute(
+                "SELECT COUNT(*) AS n FROM scan_rules"
+            ).fetchone()
+        return int(row["n"])
+
+    def is_scan_rule_initialized(self, rule_id: int) -> bool:
+        clean_id = _validate_sqlite_integer(rule_id, "scan_rule_id")
+        with self._lock:
+            connection = self._ensure_open()
+            row = connection.execute(
+                "SELECT initialized FROM scan_rules WHERE id = ?", (clean_id,)
+            ).fetchone()
+        return bool(row["initialized"]) if row is not None else False
+
+    def initialize_scan_rule(
+        self, rule_id: int, lots: list[tuple[str, str, int]]
+    ) -> None:
+        """Запомнить лоты первичной индексации правила и пометить его одним шагом."""
+        clean_id = _validate_sqlite_integer(rule_id, "scan_rule_id")
+        validated_lots: list[tuple[str, str, int]] = []
+        for marketplace, external_id, price_nano in lots:
+            clean_price = _validate_price_nano(price_nano)
+            assert clean_price is not None
+            validated_lots.append((marketplace, external_id, clean_price))
+        with self._lock:
+            connection = self._ensure_open()
+            with connection:
+                for marketplace, external_id, clean_price in validated_lots:
+                    connection.execute(
+                        "INSERT OR IGNORE INTO seen_lots"
+                        " (marketplace, external_id, price_nano, filter_id, seen_at)"
+                        " VALUES (?, ?, ?, NULL, ?)",
+                        (marketplace, external_id, clean_price, _now_text()),
+                    )
+                connection.execute(
+                    "UPDATE scan_rules SET initialized = 1 WHERE id = ?", (clean_id,)
+                )
+
     # -- helpers -------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_scan_rule(row: sqlite3.Row) -> SavedScanRule:
+        discount_raw = row["min_discount_model_pct"]
+        return SavedScanRule(
+            id=int(row["id"]),
+            collection=row["collection"],
+            max_price_nano=(
+                int(row["max_price_nano"])
+                if row["max_price_nano"] is not None
+                else None
+            ),
+            require_monochrome=bool(row["require_monochrome"]),
+            require_rare_model=bool(row["require_rare_model"]),
+            require_nice_number=bool(row["require_nice_number"]),
+            require_dark_backdrop=bool(row["require_dark_backdrop"]),
+            min_discount_model_pct=(
+                Decimal(str(discount_raw)) if discount_raw is not None else None
+            ),
+            enabled=bool(row["enabled"]),
+            initialized=bool(row["initialized"]),
+            created_at=row["created_at"],
+        )
 
     @staticmethod
     def _row_to_filter(row: sqlite3.Row) -> SavedFilter:

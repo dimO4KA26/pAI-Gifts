@@ -11,7 +11,8 @@
   const TON_RE = /^\d{1,10}([.,]\d{1,9})?$/;
   const PERCENT_RE = /^\d+([.,]\d+)?$/;
   const MARKETS = ["MRKT", "TONNEL", "GETGEMS", "PORTALS", "THERMOS", "THERMOS_ONCHAIN"];
-  const SCREENS = { search: "Поиск", compare: "Сравнение", filters: "Фильтры", status: "Статус" };
+  const SCREENS = { search: "Поиск", compare: "Сравнение", filters: "Фильтры", scan: "Находки", status: "Статус" };
+  const SCAN_LIMITATIONS = "Заявки на покупку (bid-orders) в Thermos недоступны для PORTALS — ориентир идёт на floor модели/фона/коллекции и следующий похожий лот на PORTALS. Невыставленные свежие улучшения (как в Gift Check AI) через открытый Thermos API недоступны. Цвет модели оценивается приближённо по иконке и не гарантирует визуальный «монохром» на 100%.";
   const SCOPE_NOTE = "Цены выставления до вычета комиссий. История продаж не учтена. Данные могут быть из кэша. Ссылки только на t.me/nft.";
   const ERROR_CATEGORY = {
     source: "ошибка источника Thermos (следующая проверка повторит попытку)",
@@ -589,6 +590,92 @@
     }
   }
 
+  // -- находки PORTALS -------------------------------------------------------------------
+  function gemPillClass(reason) {
+    const text = String(reason || "");
+    if (text.indexOf("монохром") >= 0) return "badge gem-mono";
+    if (text.indexOf("редк") >= 0) return "badge gem-rare";
+    if (text.indexOf("номер") >= 0) return "badge gem-number";
+    if (text.indexOf("floor") >= 0) return "badge gem-floor";
+    return "badge gem-dark";
+  }
+
+  function scanCard(hit) {
+    const title = hit.collection + (hit.number !== null && hit.number !== undefined ? " #" + hit.number : "");
+    const sub = [hit.model, hit.backdrop, hit.symbol].filter(Boolean).join(" · ") || "атрибуты не указаны";
+    const badges = [h("span", { class: "badge", text: hit.marketplace })];
+    for (const reason of hit.reasons || []) {
+      badges.push(h("span", { class: gemPillClass(reason), text: reason }));
+    }
+    const floorParts = [];
+    if (hit.model_floor_ton) {
+      floorParts.push("floor модели " + hit.model_floor_ton + " TON" + (hit.model_floor_discount_percent ? " (-" + hit.model_floor_discount_percent + "%)" : ""));
+    }
+    if (hit.backdrop_floor_ton) {
+      floorParts.push("floor фона " + hit.backdrop_floor_ton + " TON" + (hit.backdrop_floor_discount_percent ? " (-" + hit.backdrop_floor_discount_percent + "%)" : ""));
+    }
+    const action = isHttps(hit.url)
+      ? h("a", {
+          class: "btn primary", href: hit.url, target: "_blank",
+          rel: "noopener noreferrer", referrerpolicy: "no-referrer", text: "Открыть в Telegram",
+        })
+      : h("button", { class: "btn", type: "button", disabled: true, text: "Ссылки нет" });
+    const children = [
+      thumb(hit.image_url, title),
+      h("div", { class: "row" }, badges),
+      h("div", { class: "card-title", text: title }),
+      h("div", { class: "card-sub", text: sub }),
+      h("div", { class: "price" }, hit.price_ton, h("small", { text: "TON" })),
+    ];
+    if (floorParts.length) children.push(h("div", { class: "scan-floors", text: floorParts.join(" · ") }));
+    children.push(action);
+    return h("article", { class: "card" }, children);
+  }
+
+  async function runScan() {
+    const results = $("scan-results");
+    const notes = $("scan-notes");
+    const button = $("scan-run");
+    const collection = $("scan-collection").value.trim();
+    if (!collection) { toast("Укажите коллекцию"); return; }
+    const maxPriceRaw = $("scan-max-price").value.trim();
+    const discountRaw = $("scan-discount").value.trim();
+    if (maxPriceRaw && !TON_RE.test(maxPriceRaw)) { toast("Макс. цена: число в TON, например 10"); return; }
+    if (discountRaw && !PERCENT_RE.test(discountRaw)) { toast("Скидка: число процентов, например 15"); return; }
+    const body = { collection: collection, marketplace: $("scan-market").value || "PORTALS" };
+    if ($("scan-monochrome").checked) body.require_monochrome = true;
+    if ($("scan-rare").checked) body.require_rare_model = true;
+    if ($("scan-number").checked) body.require_nice_number = true;
+    if ($("scan-dark").checked) body.require_dark_backdrop = true;
+    if (maxPriceRaw) body.max_price_ton = maxPriceRaw.replace(",", ".");
+    if (discountRaw) body.min_discount_model_pct = discountRaw.replace(",", ".");
+    if ($("scan-save").checked) body.save_rule = true;
+    $("scan-scope").textContent = SCAN_LIMITATIONS;
+    notes.replaceChildren();
+    results.replaceChildren(...skeletons(4));
+    button.disabled = true;
+    try {
+      const data = await api("/api/scan", { method: "POST", body: body });
+      const noteNodes = [h("p", { text: "Находок: " + data.count + " (просмотрено " + data.viewed + ", уникальных " + data.unique + ")." })];
+      for (const limitation of data.limitations || []) noteNodes.push(h("p", { text: limitation }));
+      notes.replaceChildren(...noteNodes);
+      if (data.disclaimer) $("scan-scope").textContent = data.disclaimer + ". " + SCAN_LIMITATIONS;
+      if (!data.lots.length) {
+        results.replaceChildren(emptyState("Находок нет", "Ослабьте условия: уберите обязательные признаки или поднимите цену."));
+      } else {
+        results.replaceChildren(...data.lots.map(scanCard));
+      }
+      if (data.saved_rule_id !== null && data.saved_rule_id !== undefined) {
+        toast("Правило сохранено: ID=" + data.saved_rule_id);
+      }
+    } catch (error) {
+      results.replaceChildren(emptyState("Скан не выполнен", error.message));
+      toast(error.message);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
   // -- статус ------------------------------------------------------------------------
   async function loadStatus() {
     const box = $("status-box");
@@ -637,6 +724,11 @@
     $("screen-title").textContent = SCREENS[name];
     if (name === "compare") runCompare();
     if (name === "filters") loadFilters();
+    if (name === "scan") {
+      $("scan-scope").textContent = SCAN_LIMITATIONS;
+      const input = $("scan-collection");
+      if (!input.value.trim() && state.collection) input.value = state.collection;
+    }
     if (name === "status") loadStatus();
   }
 
@@ -662,6 +754,7 @@
     $("compare-refresh").addEventListener("click", runCompare);
     $("add-filter").addEventListener("click", openFilterSheet);
     $("check-now").addEventListener("click", runManualCheck);
+    $("scan-run").addEventListener("click", runScan);
     $("toggle-pause").addEventListener("click", togglePause);
   }
 
