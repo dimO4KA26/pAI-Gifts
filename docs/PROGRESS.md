@@ -41,6 +41,11 @@
   Один HTTPS GET, 512 KiB/10s/stop, без redirects/auth/env-proxy; свои даты,
   детерминированные категории и короткие исходные фрагменты с безопасными ссылками.
   Live HTTP и Telegram не выполнялись; SQLite/worker ещё не подключены.
+- Task 2: news-helper на том же connection/RLock, аддитивные таблицы;
+  baseline/high-water/cap, снимок до send, часовой attempt/успех и age/cap counters.
+  RED **8 failed** (нет storage.news), GREEN целевые **76 passed**;
+  полный **1055 passed in 442.13s**. Reopen, rollback, 200+protected, ошибочный
+  SQL и откат часов проверены на временной SQLite; фоновой интеграции ещё нет.
 - Попытка свежего baseline pytest не дошла до тестов:
   `/usr/bin/python3: No module named pytest`. Каталога
   `/tmp/opencode/gifts-deps` больше нет, установленной virtualenv в проекте

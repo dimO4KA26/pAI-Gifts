@@ -41,6 +41,7 @@ from typing import Optional, Union
 
 from bot.sources.models import CompletedSale
 from bot.sources.ton_address import normalize_ton_address
+from bot.storage.news import NewsStore, initialize as initialize_news
 
 # База по умолчанию: папка data/ рядом с местом запуска бота (корень проекта).
 DEFAULT_DB_PATH = Path("data") / "bot.db"
@@ -539,7 +540,9 @@ class FilterStorage:
                         "ALTER TABLE scan_rules ADD COLUMN markets TEXT NOT NULL"
                         " DEFAULT '[\"PORTALS\"]'"
                     )
+                initialize_news(self._connection)
                 self._connection.commit()
+                self.news = NewsStore(self)
         except Exception:
             # Если база открылась, но структуру создать не удалось (битый файл,
             # нет прав), соединение не оставляем висеть открытым.
