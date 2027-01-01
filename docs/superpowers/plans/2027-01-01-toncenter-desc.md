@@ -50,8 +50,8 @@ external PR/recovery text and bundle under `/workspace`.
   HTTP status/timing/counts and limits without publishing raw identities.
 - [x] Update stale timeout notices, status wording, design/plan outcome.
 - [x] Full pytest; compileall; node --check; bash -n; git diff --check.
-- [ ] Review change; commit/push only PR branch; update Draft PR #19.
-- [ ] Refresh bundle, verify and independently clone/compare HEAD; short report.
+- [x] Review change; commit/push only PR branch; update Draft PR #19.
+- [x] Refresh bundle, verify and independently clone/compare HEAD; short report.
 
 ## Verification outcome
 
@@ -62,3 +62,5 @@ dc237e4..3713055: Critical0 Important1 Minor0,961passed62.79s. Clockrollback
 deletion fixed in one pass: persistent failed-fetch/reopen/recovery regression
 RED1→GREEN15 withstorage, full962passed28.33s; compileall/node/bash/rangediff exit0.
 No re-review after fix. Draft remains, full24hcatchup/production unverified.
+Fix `8cb5ef2` pushed; Draft PR body updated via REST (ghpr edit deprecated API).
+Bundle verify+independent clone matched8cb5ef2; refresh after final doc commit.

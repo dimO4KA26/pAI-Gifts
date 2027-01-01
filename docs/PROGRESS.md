@@ -50,7 +50,15 @@
   feed не гарантированы. Полный 24h/live deployment не проверены. Точный NFT,
   unknown market/off-chain и отсутствие ranking PR 5 намеренны; PR3 lock Minor
   остаётся отдельным. Новых отложенных Minor нет. Checkout/ignored ledgers
-  сохраняются. Финальная публикация и recovery фиксируются после проверки.
+  сохраняются.
+- Опубликованы `e6ad474` (два прежних Important), `3713055` (descending),
+  `8cb5ef2` (clock rollback) в `pr4-onchain-sales`; описание PR #19 обновлено
+  через REST (gh pr edit упал на deprecated Projects GraphQL). PR открыт,
+  **Draft**, не сливался; `main` остался `dc237e4`. Recovery bundle
+  `/workspace/pAI-Gifts-pr4.bundle` проверен `git bundle verify` и независимым
+  clone с совпадением HEAD `8cb5ef2`; после этого документационного коммита
+  bundle обновляется/проверяется повторно до выдачи отчёта. Инструкция:
+  `/workspace/pAI-Gifts-pr4-RECOVERY.md`. Bundles PR 2/3 не менялись.
 
 #### История первоначальной реализации и ревью (оконный обход заменён выше)
 
