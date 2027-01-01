@@ -26,7 +26,9 @@ from decimal import Decimal, InvalidOperation
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
-from bot.services.common import INTERNAL_ERROR_TEXT, source_error_text
+from bot.services.common import INTERNAL_ERROR_TEXT, source_error_text, NowProvider, utc_now
+from bot.services.candidate_history import LocalHistory, read_local_history
+from bot.services.candidate_ranking import ListingComparison, compare_listing, candidate_sort_key
 from bot.services.errors import NameNotFoundError, SearchCommandError
 from bot.services.formatting import format_ton
 from bot.services.gem_scoring import (
@@ -50,6 +52,7 @@ from bot.services.ton_units import ton_to_nanotons
 from bot.sources.base import GiftSource, Ordering, SearchFilters
 from bot.sources.exceptions import SourceError
 from bot.sources.models import Attribute, Lot
+from bot.sources.ton_address import normalize_ton_address
 from bot.storage.database import FilterStorage, SavedScanRule, normalize_scan_markets
 
 logger = logging.getLogger(__name__)
@@ -226,6 +229,13 @@ class ScanHit:
     assessment: GemScore
     model_image_url: Optional[str] = None
     monochrome_combo: object = None
+    comparison: Optional[ListingComparison] = None
+    history: Optional[LocalHistory] = None
+    observed_at: int = 0
+    scope_viewed: int = 0
+    scope_unique: int = 0
+    scope_capped: bool = False
+    requested_priority: int = 0
 
     @property
     def reasons(self) -> tuple[str, ...]:
@@ -243,7 +253,7 @@ class ScanHit:
 
 @dataclass(frozen=True)
 class ScanResult:
-    """Итог одного скана: находки уже отсортированы (score, затем цена)."""
+    """Итог скана: запрошенные признаки, score, разница цен, затем цена."""
 
     collection: str
     markets: tuple[str, ...]
@@ -423,9 +433,11 @@ class ScannerService:
         max_pages: int = SCAN_MAX_PAGES,
         per_page: int = SCAN_SEARCH_PER_PAGE,
         monochrome_catalog: object = None,
+        now_provider: NowProvider = utc_now,
     ) -> None:
         self._source = source
         self._storage = storage
+        self._now = now_provider
         # Хранилище с таблицей monochrome_combos (или None): каталог
         # @gifts_monochrome необязателен, без него работает цветовая проверка.
         self._monochrome_catalog = monochrome_catalog
@@ -503,6 +515,7 @@ class ScannerService:
 
     def run_scan(self, options: ScanOptions) -> ScanResult:
         """Один скан: резолв коллекции, страницы PORTALS, оценка и отбор."""
+        observed_at = int(self._now().timestamp())
         canonical, error_text = resolve_collection(
             self._source, options.collection, command_hint="/scan"
         )
@@ -550,6 +563,7 @@ class ScannerService:
 
         hits: list[ScanHit] = []
         color_cache: dict[str, Optional[tuple[int, int, int]]] = {}
+        history_cache: dict[Optional[str], LocalHistory] = {}
         for lot in unique_lots:
             model_name = attr_name(lot.model)
             backdrop_name = attr_name(lot.backdrop)
@@ -587,6 +601,14 @@ class ScannerService:
             )
             if not self._passes_filters(lot, assessment, options):
                 continue
+            address_key = normalize_ton_address(lot.address) if lot.address else None
+            history_key = address_key or lot.address
+            if history_key not in history_cache:
+                history_cache[history_key] = read_local_history(self._storage, lot.address, now=observed_at)
+            mono_priority = 0
+            if options.require_monochrome:
+                mono_priority = (3 if assessment.curated_monochrome else
+                                 2 if assessment.monochrome else 1)
             hits.append(
                 ScanHit(
                     lot=lot,
@@ -595,10 +617,16 @@ class ScannerService:
                         model_info.image_url if model_info is not None else None
                     ),
                     monochrome_combo=combo,
+                    comparison=compare_listing(lot, tuple(local_lots)),
+                    history=history_cache[history_key],
+                    observed_at=observed_at,
+                    scope_viewed=len(loaded.items), scope_unique=len(unique_lots),
+                    scope_capped=loaded.page_cap_hit,
+                    requested_priority=mono_priority,
                 )
             )
 
-        hits.sort(key=lambda hit: (-hit.score, hit.lot.price_nano, hit.lot.external_id))
+        hits.sort(key=candidate_sort_key)
         return ScanResult(
             collection=canonical,
             markets=markets,

@@ -372,3 +372,30 @@ def test_scan_curated_monochrome_fields(tmp_path):
         return True
 
     assert with_client(tmp_path, scan_source(), scenario)
+
+
+def test_api_keeps_comparison_priority_for_single_and_multiple_collections(tmp_path):
+    lots = [make_lot(marketplace="PORTALS", external_id=id, collection=collection,
+                     price_nano=price*TON, model=model, backdrop="Red", symbol="Moon", number=number)
+            for id, collection, price, model, number in [
+                ("a-no-pair", "Xmas Stocking", 1, "Other", 124567),
+                ("z-gap", "Xmas Stocking", 8, "Snow", 124568),
+                ("reference", "Xmas Stocking", 10, "Snow", 124569),
+                ("toy", "Toy Bear", 2, "Other", 124570)]]
+    source = FakeGiftSource(collections=[Collection("Xmas Stocking"), Collection("Toy Bear")])
+    def search(filters):
+        source.search_calls.append(filters)
+        sample = [s for s in lots if s.collection == filters.collection]
+        return SearchResult(sample, len(sample), 1, 1)
+    source.search_lots = search
+
+    async def scenario(client, _storage):
+        for collections in [["Xmas Stocking"], ["Xmas Stocking", "Toy Bear"]]:
+            response = await client.post("/api/scan", json={"collections": collections, "max_price_ton": "9"},
+                                         headers=fresh_headers())
+            assert response.status == 200
+            data = await response.json()
+            assert data["lots"][0]["external_id"] == "z-gap"
+            assert "comparison" not in data["lots"][0]  # Existing schema, no UI redesign.
+        return True
+    assert with_client(tmp_path, source, scenario)
