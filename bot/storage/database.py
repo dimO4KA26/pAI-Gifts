@@ -39,6 +39,9 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Optional, Union
 
+from bot.sources.models import CompletedSale
+from bot.sources.ton_address import normalize_ton_address
+
 # База по умолчанию: папка data/ рядом с местом запуска бота (корень проекта).
 DEFAULT_DB_PATH = Path("data") / "bot.db"
 
@@ -56,6 +59,19 @@ _MAX_DIFF_PERCENT = Decimal("99")
 # нельзя записать в базу: sqlite3 падает с OverflowError. Поэтому цену
 # проверяем заранее и возвращаем понятную ошибку.
 SQLITE_MAX_INT = 9_223_372_036_854_775_807
+SALES_RETENTION_SECONDS = 30 * 86400
+SALES_MAX_RECORDS = 10000
+
+
+@dataclass(frozen=True)
+class SalesCheckpoint:
+    source: str
+    window_start: int
+    window_end: int
+    cursor: Optional[str]
+    complete: bool
+    updated_at: int
+    last_error: Optional[str] = None
 
 # Типографские апострофы, которые канал @gifts_monochrome ставит в названия
 # (например, «Khabib’s Papakha»), приводятся к обычному '... Тогда ключ пары
@@ -442,6 +458,28 @@ class FilterStorage:
                 self._connection.execute(_CREATE_SCAN_RULES_SQL)
                 self._connection.execute(_CREATE_OBSERVATIONS_SQL)
                 self._connection.execute(_CREATE_OUTBOX_SQL)
+                self._connection.execute("""
+                    CREATE TABLE IF NOT EXISTS completed_sales (
+                        source TEXT NOT NULL, trace_id TEXT NOT NULL,
+                        action_id TEXT NOT NULL, nft_address TEXT NOT NULL,
+                        price_nano INTEGER NOT NULL CHECK(price_nano > 0),
+                        occurred_at INTEGER NOT NULL,
+                        collection_address TEXT, marketplace TEXT,
+                        PRIMARY KEY(source, trace_id, action_id)
+                    )
+                """)
+                self._connection.execute(
+                    "CREATE INDEX IF NOT EXISTS sales_nft_time"
+                    " ON completed_sales(nft_address, occurred_at)"
+                )
+                self._connection.execute("""
+                    CREATE TABLE IF NOT EXISTS sales_checkpoints (
+                        source TEXT PRIMARY KEY, window_start INTEGER NOT NULL,
+                        window_end INTEGER NOT NULL, cursor TEXT,
+                        complete INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                        last_error TEXT
+                    )
+                """)
                 outbox_columns = {
                     row["name"] for row in self._connection.execute("PRAGMA table_info(notification_outbox)")
                 }
@@ -522,6 +560,80 @@ class FilterStorage:
         return self._connection
 
     # -- фильтры ------------------------------------------------------------------
+
+    def get_sales_checkpoint(self, source: str) -> Optional[SalesCheckpoint]:
+        with self._lock:
+            row = self._ensure_open().execute(
+                "SELECT * FROM sales_checkpoints WHERE source=?", (source,),
+            ).fetchone()
+            if row is None:
+                return None
+            fields = dict(row)
+            fields["complete"] = bool(fields["complete"])
+            return SalesCheckpoint(**fields)
+
+    def record_sales_error(self, source: str, error: str) -> None:
+        """Keep the checkpoint unchanged; only a safe error category is retained."""
+        with self._lock:
+            conn = self._ensure_open()
+            with conn:
+                conn.execute("UPDATE sales_checkpoints SET last_error=? WHERE source=?",
+                             (error[:100], source))
+
+    def save_sales_page(
+        self, sales: tuple[CompletedSale, ...], checkpoint: SalesCheckpoint, *, now: int,
+    ) -> None:
+        """Page and exact cursor filters commit together, or neither does."""
+        if (not checkpoint.source or type(now) is not int or now < 0
+                or type(checkpoint.window_start) is not int
+                or type(checkpoint.window_end) is not int
+                or not 0 <= checkpoint.window_start <= checkpoint.window_end
+                or checkpoint.complete and checkpoint.cursor is not None):
+            raise ValueError("invalid sales checkpoint")
+        for sale in sales:
+            if (sale.source != checkpoint.source
+                    or not sale.trace_id or not sale.action_id
+                    or normalize_ton_address(sale.nft_address) != sale.nft_address
+                    or type(sale.price_nano) is not int or not 0 < sale.price_nano <= SQLITE_MAX_INT
+                    or type(sale.occurred_at) is not int or sale.occurred_at < 0):
+                raise ValueError("invalid completed sale")
+        with self._lock:
+            conn = self._ensure_open()
+            with conn:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO completed_sales VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    [(s.source, s.trace_id, s.action_id, s.nft_address, s.price_nano,
+                      s.occurred_at, s.collection_address, s.marketplace) for s in sales],
+                )
+                conn.execute("""
+                    INSERT INTO sales_checkpoints VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(source) DO UPDATE SET
+                        window_start=excluded.window_start, window_end=excluded.window_end,
+                        cursor=excluded.cursor, complete=excluded.complete,
+                        updated_at=excluded.updated_at, last_error=excluded.last_error
+                """, (checkpoint.source, checkpoint.window_start, checkpoint.window_end,
+                      checkpoint.cursor, checkpoint.complete, checkpoint.updated_at,
+                      checkpoint.last_error))
+                conn.execute("DELETE FROM completed_sales WHERE occurred_at < ? OR occurred_at > ?",
+                             (now - SALES_RETENTION_SECONDS, now))
+                conn.execute("""
+                    DELETE FROM completed_sales WHERE rowid IN (
+                        SELECT rowid FROM completed_sales
+                        ORDER BY occurred_at DESC, source, trace_id, action_id LIMIT -1 OFFSET ?
+                    )
+                """, (SALES_MAX_RECORDS,))
+
+    def list_sales(self, nft_address: str, *, now: int) -> tuple[CompletedSale, ...]:
+        address = normalize_ton_address(nft_address)
+        if address is None:
+            return ()
+        with self._lock:
+            rows = self._ensure_open().execute(
+                "SELECT * FROM completed_sales WHERE nft_address=? AND occurred_at BETWEEN ? AND ?"
+                " ORDER BY occurred_at DESC, source, trace_id, action_id",
+                (address, now - SALES_RETENTION_SECONDS, now),
+            ).fetchall()
+            return tuple(CompletedSale(**dict(row)) for row in rows)
 
     def add_filter(
         self,
