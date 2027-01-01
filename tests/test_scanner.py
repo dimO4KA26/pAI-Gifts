@@ -507,6 +507,24 @@ class FakeSender:
 
 
 class TestScanNotifications:
+    def test_price_rise_outside_scan_budget_is_still_observed(self, tmp_path):
+        source = scanner_source([])
+        scanner, storage, _calls = make_scanner(tmp_path, source, fetcher=lambda url: None)
+        sender = FakeSender()
+        service = NotificationService(
+            source, storage, sender, now_provider=lambda: NOW, owner_id=OWNER, scanner=scanner,
+        )
+        scanner.save_scan_rule(ScanOptions(collection="Xmas Stocking", max_price_nano=10 * TON))
+        results = []
+        for price in (10, 8, 11, 9, 9):
+            lot = make_lot(marketplace="PORTALS", external_id="volatile", price_nano=price * TON,
+                           model="Common", backdrop="Onyx", number=777)
+            source.search_result = SearchResult([lot], 1, 1, 1)
+            source.lots[("PORTALS", "volatile")] = lot
+            results.append(service.run_cycle())
+        assert results == [0, 1, 0, 1, 0]
+        storage.close()
+
     def test_restarted_scan_rule_uses_saved_markets_for_notifications(self, tmp_path):
         path = tmp_path / "bot.db"
         source = scanner_source([])

@@ -20,6 +20,8 @@ import logging
 import math
 import time
 import threading
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Optional
 from urllib.parse import quote
 
@@ -83,6 +85,7 @@ class ThermosSource(GiftSource):
         attributes_cache_ttl: float = DEFAULT_ATTRIBUTES_TTL_SECONDS,
         client: Optional[httpx.Client] = None,
         clock: Optional[Callable[[], float]] = None,
+        wall_clock: Optional[Callable[[], float]] = None,
         sleep: Optional[Callable[[float], None]] = None,
         stop_event: Optional[threading.Event] = None,
     ) -> None:
@@ -94,6 +97,7 @@ class ThermosSource(GiftSource):
         self._min_pause_seconds = min_pause_seconds
         self._backoff_base_seconds = backoff_base_seconds
         self._clock = clock if clock is not None else time.monotonic
+        self._wall_clock = wall_clock if wall_clock is not None else time.time
         self._request_lock = threading.Lock()
         self._cache_lock = threading.Lock()
         # Отдельный lock не даёт close() закрыть client во время активного
@@ -223,7 +227,7 @@ class ThermosSource(GiftSource):
             self._last_request_at = self._clock()
 
     @staticmethod
-    def _parse_retry_after(response: httpx.Response) -> Optional[float]:
+    def _parse_retry_after(response: httpx.Response, *, now: Optional[float] = None) -> Optional[float]:
         value = response.headers.get("Retry-After")
         if value is None:
             return None
@@ -231,8 +235,13 @@ class ThermosSource(GiftSource):
         try:
             seconds = float(text)
         except ValueError:
-            # Возможен HTTP-date — парсить не обязательно, игнорируем (вернём None).
-            return None
+            try:
+                deadline = parsedate_to_datetime(text)
+                if deadline.tzinfo is None:
+                    deadline = deadline.replace(tzinfo=timezone.utc)
+                seconds = max(0.0, deadline.timestamp() - (time.time() if now is None else now))
+            except (ValueError, TypeError, OverflowError):
+                return None
         # Защита от мусора в заголовке: NaN, бесконечность и отрицательные
         # значения отклоняем, слишком большие — ограничиваем разумным потолком.
         if not math.isfinite(seconds) or seconds < 0:
@@ -292,10 +301,8 @@ class ThermosSource(GiftSource):
             if status == 429 or 500 <= status < 600:
                 if attempt < self._max_retries:
                     attempt += 1
-                    retry_after = self._parse_retry_after(response)
-                    retry_after_received_at = (
-                        response_received_at if status == 429 else None
-                    )
+                    retry_after = self._parse_retry_after(response, now=self._wall_clock())
+                    retry_after_received_at = response_received_at
                     continue
                 raise SourceHTTPError(
                     status, url=url, body=response.text[:500]

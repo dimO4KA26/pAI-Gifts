@@ -330,6 +330,110 @@ def test_hour_limit_survives_reopen(tmp_path):
     assert svc2.run_cycle() == 1
 
 
+def test_every_observed_drop_including_a_previously_sent_price(tmp_path):
+    ton = 1_000_000_000
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking", model="Snow")
+    sender = FakeSender()
+    svc = service(source_for(pair(cheap_price=10 * ton)), db, sender)
+    assert svc.run_cycle() == 0
+    results = []
+    for price in (8, 10, 9, 9, 10, 8, 8):
+        replace_source(svc, source_for(pair(cheap_price=price * ton)))
+        results.append(svc.run_cycle())
+    assert results == [1, 0, 1, 0, 0, 1, 0]
+    assert len(sender.messages) == 3
+    assert db.count_sent_since(int(NOW.timestamp()) - 3600) == 3
+
+
+def test_outbox_survives_restart_and_search_page_omission(tmp_path):
+    clock = Clock(NOW)
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking", model="Snow")
+    sender = FakeSender()
+    svc = service(source_for(pair()), db, sender, limit=1, clock=clock)
+    assert svc.run_cycle() == 0
+    db.mark_sent(marketplace="OTHER", external_id="budget", price_nano=1,
+                 sent_at_epoch=int(NOW.timestamp()))
+    candidate, expensive = pair("queued", 6_000_000_000, number=7)
+    replace_source(svc, source_for([candidate, expensive]))
+    assert svc.run_cycle() == 0
+    assert "В очереди: 1" in svc.status()
+    db.close()
+    clock.advance(3601)
+    with FilterStorage(tmp_path / "bot.db") as reopened:
+        source = source_for([])  # absent from search is NOT evidence of sale
+        source.lots[(candidate.marketplace, candidate.external_id)] = candidate
+        restarted = service(source, reopened, sender, limit=1, clock=clock)
+        assert restarted.run_cycle() == 1
+        assert "Возраст кандидата: 3601 с" in sender.messages[0][0]
+        assert "задерж" in sender.messages[0][0].lower()
+        assert "В очереди: 0" in restarted.status()
+        assert restarted.run_cycle() == 0
+
+
+def test_queue_expiry_is_explicit_not_a_sale(tmp_path):
+    clock = Clock(NOW)
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking", model="Snow")
+    sender = FakeSender()
+    svc = service(source_for(pair()), db, sender, limit=1, clock=clock)
+    svc.run_cycle()
+    db.mark_sent(marketplace="OTHER", external_id="budget", price_nano=1,
+                 sent_at_epoch=int(NOW.timestamp()))
+    replace_source(svc, source_for(pair("queued", 6_000_000_000)))
+    assert svc.run_cycle() == 0
+    clock.advance(86401)
+    assert svc.run_cycle() == 0
+    assert sender.messages == []
+    assert "истекло/отменено: 1" in svc.status()
+    assert "не доказывает продажу" in svc.status()
+
+
+def test_notification_reserves_utf16_space_for_age_and_disclaimer(tmp_path):
+    db = storage(tmp_path)
+    model = "😀" * 2500
+    db.add_filter("Xmas Stocking", model=model)
+    sender = FakeSender()
+    svc = service(source_for(pair(model=model)), db, sender)
+    svc.run_cycle()
+    replace_source(svc, source_for(pair("new", 6_000_000_000, model=model)))
+    assert svc.run_cycle() == 1
+    text = sender.messages[0][0]
+    assert len(text.encode("utf-16-le")) // 2 <= 4096
+    assert "Возраст кандидата:" in text
+    assert "Маржа неизвестна" in text
+
+
+def test_automatic_delivery_is_spaced_for_one_telegram_chat(tmp_path):
+    times = []
+    elapsed = [0.0]
+    waits = []
+
+    def wait(seconds):
+        waits.append(seconds)
+        elapsed[0] += seconds
+        return False
+
+    class TimedSender(FakeSender):
+        def send(self, text, buttons=()):
+            times.append(elapsed[0])
+            return super().send(text, buttons)
+
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking")
+    source = source_for([])
+    svc = NotificationService(source, db, TimedSender(), now_provider=lambda: NOW,
+                              delivery_clock=lambda: elapsed[0], delivery_wait=wait)
+    svc.run_cycle()
+    a, a_next = pair("a", model="Snow")
+    b, b_next = pair("b", model="Ice", number=2)
+    replace_source(svc, source_for([a, a_next, b, b_next]))
+    assert svc.run_cycle() == 2
+    assert times == [0.0, 1.0]
+    assert waits == [1.0]
+
+
 def test_cycles_do_not_overlap(tmp_path):
     cheap, expensive = pair()
     db = storage(tmp_path)

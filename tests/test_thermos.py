@@ -394,6 +394,45 @@ class TestBestBuyOrder:
 
 
 class TestErrors:
+    @pytest.mark.parametrize("status", [429, 503])
+    def test_http_date_wait_is_measured_at_response_receipt(self, status):
+        from datetime import datetime, timezone
+        from email.utils import format_datetime
+
+        base = datetime(2027, 1, 1, tzinfo=timezone.utc).timestamp()
+        clock = FakeClock()
+
+        def slow_reply(request):
+            clock.advance(5)
+            deadline = datetime.fromtimestamp(base + 1012, timezone.utc)
+            return httpx.Response(status, headers={"Retry-After": format_datetime(deadline, usegmt=True)})
+
+        source, recording, _ = make_source(
+            [slow_reply, json_response(load_sample("collections.json"))], clock=clock,
+            wall_clock=lambda: base + clock.now, max_retries=1,
+        )
+        source.list_collections()
+        assert len(recording.requests) == 2
+        assert clock.sleeps == [7.0]
+
+    @pytest.mark.parametrize("header, expected", [
+        ("Fri, 01 Jan 2027 00:16:39 GMT", 1.0),  # past: normal backoff
+        ("Fri, 01 Jan 2027 23:59:59 GMT", 300.0),
+        ("not a date", 1.0),
+    ])
+    def test_http_date_past_invalid_and_capped(self, header, expected):
+        from datetime import datetime, timezone
+
+        base = datetime(2027, 1, 1, tzinfo=timezone.utc).timestamp()
+        clock = FakeClock()
+        source, _, _ = make_source(
+            [httpx.Response(429, headers={"Retry-After": header}),
+             json_response(load_sample("collections.json"))], clock=clock,
+            wall_clock=lambda: base + clock.now,
+        )
+        source.list_collections()
+        assert clock.sleeps == [expected]
+
     def test_server_error_5xx_raises_after_retries(self) -> None:
         source, recording, _ = make_source(
             [httpx.Response(500, text="internal error")], max_retries=2

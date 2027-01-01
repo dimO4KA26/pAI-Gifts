@@ -252,6 +252,79 @@ class TestSeenLots:
         assert storage.is_new_lot("MRKT", "lot-1", 9 * ton) is False
 
 
+class TestObservedPrices:
+    def test_every_drop_relative_to_last_observation_survives_restart(self, db_path):
+        ton = 1_000_000_000
+        with FilterStorage(db_path) as db:
+            db.observe_lot("MRKT", "gift", 10 * ton, observed_at_epoch=100, baseline=True)
+            assert not db.is_new_lot("MRKT", "gift", 10 * ton)
+            for price, timestamp, expected in [(8, 101, True), (10, 102, False)]:
+                db.observe_lot("MRKT", "gift", price * ton, observed_at_epoch=timestamp)
+                assert db.is_new_lot("MRKT", "gift", price * ton) is expected
+                if expected:
+                    db.mark_sent(marketplace="MRKT", external_id="gift",
+                                 price_nano=price * ton, sent_at_epoch=timestamp)
+        with FilterStorage(db_path) as db:
+            db.observe_lot("MRKT", "gift", 9 * ton, observed_at_epoch=103)
+            assert db.is_new_lot("MRKT", "gift", 9 * ton)
+            db.mark_sent(marketplace="MRKT", external_id="gift", price_nano=9 * ton,
+                         sent_at_epoch=103)
+            db.observe_lot("MRKT", "gift", 9 * ton, observed_at_epoch=104)
+            assert not db.is_new_lot("MRKT", "gift", 9 * ton)
+            db.observe_lot("PORTALS", "gift", 9 * ton, observed_at_epoch=104)
+            assert db.is_new_lot("PORTALS", "gift", 9 * ton)
+
+    def test_same_price_can_be_a_new_event_and_counts_each_delivery(self, storage):
+        db = storage
+        for price, timestamp in [(10, 1), (8, 2), (10, 3), (8, 4)]:
+            db.observe_lot("MRKT", "gift", price, observed_at_epoch=timestamp,
+                           baseline=timestamp == 1)
+            if price == 8:
+                assert not db.is_sent("MRKT", "gift", 8)
+                db.mark_sent(marketplace="MRKT", external_id="gift", price_nano=8,
+                             sent_at_epoch=timestamp)
+        assert db.count_sent_since(0) == 2
+        assert db.is_sent("MRKT", "gift", 8)
+
+    def test_outbox_is_durable_bounded_and_acknowledged_atomically(self, db_path):
+        with FilterStorage(db_path) as db:
+            for index in range(3):
+                db.observe_lot("MRKT", str(index), 8, observed_at_epoch=100)
+            assert db.enqueue_notification("MRKT", "0", 8, payload="snapshot", limit=2)
+            assert db.enqueue_notification("MRKT", "0", 8, payload="duplicate", limit=2)
+            assert db.enqueue_notification("MRKT", "1", 8, payload="second", limit=2)
+            assert not db.enqueue_notification("MRKT", "2", 8, payload="overflow", limit=2)
+            assert db.is_new_lot("MRKT", "2", 8)  # overflow is not delivery
+        with FilterStorage(db_path) as db:
+            pending = db.list_pending_notifications()
+            assert len(pending) == 2
+            assert pending[0]["payload"] == "snapshot"
+            assert pending[0]["detected_at"] == 100
+            db.mark_sent(marketplace="MRKT", external_id="0", price_nano=8,
+                         sent_at_epoch=200)
+            assert len(db.list_pending_notifications()) == 1
+            assert db.notification_queue_status()[0] == 1
+
+    def test_legacy_seen_and_sent_history_is_preserved(self, db_path):
+        with FilterStorage(db_path) as db:
+            db.check_and_mark_seen(filter_id=None, marketplace="MRKT",
+                                   external_id="gift", price_nano=10)
+            db.mark_sent(marketplace="MRKT", external_id="gift", price_nano=8,
+                         sent_at_epoch=20)
+        # Simulate database written by the pre-PR-2 application.
+        with sqlite3.connect(db_path) as connection:
+            connection.execute("DROP TABLE IF EXISTS lot_observations")
+            connection.execute("DROP TABLE IF EXISTS notification_deliveries")
+        for _ in range(2):
+            with FilterStorage(db_path) as db:
+                assert db.count_seen_lots() == 2
+                assert db.is_sent("MRKT", "gift", 8)
+                assert db.count_sent_since(0) == 1
+                db.observe_lot("MRKT", "gift", 10, observed_at_epoch=30)
+                db.observe_lot("MRKT", "gift", 9, observed_at_epoch=31)
+                assert db.is_new_lot("MRKT", "gift", 9)
+
+
 class TestSQLiteIntegerBoundAndTransactions:
     def test_price_above_signed_64_bit_is_clear_error(self, storage: FilterStorage) -> None:
         with pytest.raises(PriceTooLargeError, match="слишком большая"):

@@ -424,6 +424,11 @@ class FilterService:
         """Найти сделки и честно описать ограниченную постраничную выборку."""
         loaded = self._load_lot_sample(saved_filter)
         matched = self._matched_lots(saved_filter, loaded.items)
+        for lot in matched:
+            self._storage.observe_lot(
+                lot.marketplace, lot.external_id, lot.price_nano,
+                observed_at_epoch=int(self._now_provider().timestamp()),
+            )
         deals = self._deals_from_matched(saved_filter, matched)
         note = sample_note(
             viewed=len(loaded.items),
