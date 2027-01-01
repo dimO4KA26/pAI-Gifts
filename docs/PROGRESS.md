@@ -39,7 +39,14 @@
   в docs/API_TONCENTER.md, сбор остаётся выключенным по умолчанию.
   После исправления справки полный pytest — **922 passed in 27.79s**;
   compileall, node --check, bash -n и diff --check — exit 0.
-  Независимое read-only ревью ещё выполняется.
+  Свежий прогон перед публикацией — **922 passed in 28.03s**.
+- Опубликован **Draft PR #19**:
+  https://github.com/dimO4KA26/pAI-Gifts/pull/19, ветка `pr4-onchain-sales`.
+  Независимое read-only ревью ещё выполняется. Draft не предназначен для
+  merge: live оконная догрузка не прошла. `main` не менялся, PR 5 не начинался.
+  Recovery: `/workspace/pAI-Gifts-pr4.bundle` и
+  `/workspace/pAI-Gifts-pr4-RECOVERY.md`; финальный bundle обновляется после
+  публикационных коммитов. Предварительный bundle восстановлен независимым clone.
 
 ### PR 3 — измерения задержек и один процесс
 
