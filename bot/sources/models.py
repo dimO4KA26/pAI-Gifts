@@ -185,3 +185,6 @@ class SalesPage:
     sales: tuple[CompletedSale, ...]
     next_cursor: Optional[str]
     action_count: int
+    # Raw bounds include filtered/unsupported actions, not only accepted sales.
+    oldest_utime: Optional[int] = None
+    newest_utime: Optional[int] = None

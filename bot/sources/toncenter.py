@@ -30,7 +30,7 @@ def _text(value, field: str) -> str:
     return value
 
 
-def _sale(action, start: int, end: int) -> Optional[CompletedSale]:
+def _sale(action) -> Optional[CompletedSale]:
     if not isinstance(action, dict) or not isinstance(action.get("type"), str):
         raise SourceParseError("TON Center: invalid action")
     if action["type"] != "nft_purchase":
@@ -66,7 +66,7 @@ def _sale(action, start: int, end: int) -> Optional[CompletedSale]:
         if collection is None:
             raise SourceParseError("TON Center: invalid collection address")
     when = action.get("trace_end_utime")
-    if address is None or type(when) is not int or not start <= when <= end:
+    if address is None:
         raise SourceParseError("TON Center: invalid NFT or purchase time")
     market = details.get("marketplace")
     if market is not None:
@@ -136,8 +136,8 @@ class ToncenterSource:
             raise ValueError("invalid TON Center window or page limit")
         if cursor is not None and (not isinstance(cursor, str) or not cursor or len(cursor) > 4096):
             raise ValueError("invalid TON Center cursor")
-        params = {"action_type": "nft_purchase", "start_utime": start_utime,
-                  "end_utime": end_utime, "limit": limit, "sort": "asc"}
+        # Bounds are local only: TON Center's time-filtered route times out.
+        params = {"action_type": "nft_purchase", "limit": limit, "sort": "desc"}
         if cursor is not None:
             params["cursor"] = cursor
         if not self._lock.acquire(blocking=wait_until_ready):
@@ -188,8 +188,18 @@ class ToncenterSource:
             if (next_cursor == cursor and cursor is not None
                     or len(actions) == limit and not next_cursor):
                 raise SourceParseError("TON Center: non-progressing or missing cursor")
-            sales = tuple(sale for action in actions
-                          if (sale := _sale(action, start_utime, end_utime)) is not None)
-            return SalesPage(sales, next_cursor, len(actions))
+            times = []
+            sales = []
+            for action in actions:
+                when = action.get("trace_end_utime") if isinstance(action, dict) else None
+                if type(when) is not int or not 0 <= when <= 2**31 - 1:
+                    raise SourceParseError("TON Center: invalid action time")
+                times.append(when)
+                # Validate even out-of-range purchases; no partial page success.
+                sale = _sale(action)
+                if sale is not None and start_utime <= when <= end_utime:
+                    sales.append(sale)
+            return SalesPage(tuple(sales), next_cursor, len(actions),
+                             min(times) if times else None, max(times) if times else None)
         finally:
             self._lock.release()

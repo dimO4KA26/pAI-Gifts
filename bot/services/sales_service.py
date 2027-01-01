@@ -1,4 +1,4 @@
-"""One bounded page in the existing worker; local-only history for the owner."""
+"""Bounded descending pages in the existing worker; local-only owner history."""
 
 from __future__ import annotations
 
@@ -25,10 +25,13 @@ def _utc(timestamp: int) -> str:
 
 class SalesCollector:
     def __init__(self, source: SalesSource, storage: FilterStorage, *,
-                 now_provider: NowProvider = utc_now) -> None:
+                 now_provider: NowProvider = utc_now, max_pages: int = 1) -> None:
+        if type(max_pages) is not int or not 1 <= max_pages <= 10:
+            raise ValueError("sales max_pages must be an integer from 1 to 10")
         self._source = source
         self._storage = storage
         self._now = now_provider
+        self._max_pages = max_pages
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self.set_stop_event(self._stop)
@@ -48,39 +51,62 @@ class SalesCollector:
     def sync_once(self) -> int:
         if self._stop.is_set() or not self._lock.acquire(blocking=False):
             return 0
+        processed = 0
         try:
             now = int(self._now().timestamp())
             checkpoint = self._storage.get_sales_checkpoint("toncenter")
-            if checkpoint is None or checkpoint.complete:
-                horizon = max(0, now-300)
+            if checkpoint is None or checkpoint.complete or checkpoint.watermark is None:
+                watermark = 0
+                if checkpoint is not None:
+                    watermark = checkpoint.watermark
+                    if watermark is None:
+                        watermark = checkpoint.window_end if checkpoint.complete else 0
+                horizon = max(watermark, now-300, 0)
                 if checkpoint is None:
                     start = max(0, horizon-86400)
-                elif checkpoint.window_end + 3600 < horizon:
-                    start = checkpoint.window_end
+                elif checkpoint.watermark is None:
+                    # An ascending cursor cannot be reused with descending sort.
+                    # Replay its full lower range; sales dedup makes this safe.
+                    start = min(checkpoint.window_start, horizon)
                 else:
-                    start = max(0, min(checkpoint.window_end, horizon)-600)
-                checkpoint = SalesCheckpoint("toncenter", start, min(start+3600, horizon),
+                    start = max(0, watermark-600)
+                checkpoint = SalesCheckpoint("toncenter", start, horizon,
                                              None, False,
-                                             checkpoint.updated_at if checkpoint else 0)
-                # Freeze the original window even if the very first GET fails.
+                                              checkpoint.updated_at if checkpoint else 0,
+                                              watermark=watermark)
+                # Freeze bounds even on first GET failure; never skip a partial tail.
                 self._storage.save_sales_page((), checkpoint, now=now)
-            page = self._source.fetch_sales(start_utime=checkpoint.window_start,
-                                             end_utime=checkpoint.window_end,
-                                             cursor=checkpoint.cursor, limit=100,
-                                             wait_until_ready=False)
-            if self._stop.is_set():
-                return 0
-            if ((page.next_cursor is not None and page.next_cursor == checkpoint.cursor)
-                    or page.action_count == 100 and not page.next_cursor):
-                raise SourceParseError("TON Center: cursor did not progress")
-            saved = replace(checkpoint, cursor=page.next_cursor,
-                            complete=page.next_cursor is None, updated_at=now, last_error=None)
-            self._storage.save_sales_page(page.sales, saved, now=now)
-            return len(page.sales)
+            cursors = {checkpoint.cursor} if checkpoint.cursor is not None else set()
+            for _ in range(self._max_pages):
+                if self._stop.is_set():
+                    break
+                page = self._source.fetch_sales(start_utime=checkpoint.window_start,
+                                               end_utime=checkpoint.window_end,
+                                               cursor=checkpoint.cursor, limit=100,
+                                               wait_until_ready=False)
+                if self._stop.is_set():
+                    break
+                if ((page.next_cursor is not None and page.next_cursor in cursors)
+                        or page.action_count == 100 and not page.next_cursor):
+                    raise SourceParseError("TON Center: cursor did not progress")
+                # Use ALL raw times, never the min or only the accepted TON sales.
+                # Follow equality to retain distinct identities across page ties.
+                complete = (page.next_cursor is None or page.newest_utime is not None
+                            and page.newest_utime < checkpoint.window_start)
+                saved = replace(checkpoint, cursor=None if complete else page.next_cursor,
+                                complete=complete, updated_at=now, last_error=None,
+                                watermark=checkpoint.window_end if complete else checkpoint.watermark)
+                self._storage.save_sales_page(page.sales, saved, now=now)
+                processed += len(page.sales)
+                checkpoint = saved
+                if complete:
+                    break
+                cursors.add(page.next_cursor)
+            return processed
         except SourceNotReady:
             # Not an empty successful page and not an error: leave cursor,
             # last success and actual provider error untouched for next cycle.
-            return 0
+            return processed
         except Exception as exc:  # history must never prevent delivery of alerts
             category = type(exc).__name__
             logger.warning("on-chain history page failed: %s", category)
@@ -88,7 +114,7 @@ class SalesCollector:
                 self._storage.record_sales_error("toncenter", category)
             except Exception:
                 logger.warning("could not save on-chain history error")
-            return 0
+            return processed
         finally:
             self._lock.release()
 
@@ -97,10 +123,13 @@ class SalesCollector:
         if checkpoint is None:
             return "Сбор TON Center включён; первая страница ещё не получена."
         now = int(self._now().timestamp())
-        result = (f"Сбор TON Center включён; окно {_utc(checkpoint.window_start)} — "
+        watermark = (_utc(checkpoint.watermark) if checkpoint.watermark else "ещё нет")
+        result = (f"Сбор TON Center включён; локальный диапазон {_utc(checkpoint.window_start)} — "
                   f"{_utc(checkpoint.window_end)}; "
-                  f"{'окно прочитано' if checkpoint.complete else 'пагинация не завершена'}; "
-                  f"отставание конца окна: {max(0, now-checkpoint.window_end)} с.")
+                  f"{'диапазон прочитан' if checkpoint.complete else 'пагинация не завершена'}; "
+                  f"watermark: {watermark}.")
+        if checkpoint.watermark:
+            result += f" Отставание watermark: {max(0, now-checkpoint.watermark)} с."
         if checkpoint.updated_at:
             result += f" Последняя страница: {_utc(checkpoint.updated_at)}."
         if checkpoint.last_error:

@@ -72,6 +72,9 @@ class SalesCheckpoint:
     complete: bool
     updated_at: int
     last_error: Optional[str] = None
+    # None marks the old ascending/windowed cursor format (must be replayed).
+    # Partial descending scans retain the last fully completed upper bound.
+    watermark: Optional[int] = None
 
 # Типографские апострофы, которые канал @gifts_monochrome ставит в названия
 # (например, «Khabib’s Papakha»), приводятся к обычному '... Тогда ключ пары
@@ -480,6 +483,11 @@ class FilterStorage:
                         last_error TEXT
                     )
                 """)
+                sales_columns = {
+                    row["name"] for row in self._connection.execute("PRAGMA table_info(sales_checkpoints)")
+                }
+                if "watermark" not in sales_columns:
+                    self._connection.execute("ALTER TABLE sales_checkpoints ADD COLUMN watermark INTEGER")
                 outbox_columns = {
                     row["name"] for row in self._connection.execute("PRAGMA table_info(notification_outbox)")
                 }
@@ -583,12 +591,15 @@ class FilterStorage:
     def save_sales_page(
         self, sales: tuple[CompletedSale, ...], checkpoint: SalesCheckpoint, *, now: int,
     ) -> None:
-        """Page and exact cursor filters commit together, or neither does."""
+        """Page, frozen local bounds, cursor and completed watermark commit together."""
         if (not checkpoint.source or type(now) is not int or now < 0
                 or type(checkpoint.window_start) is not int
                 or type(checkpoint.window_end) is not int
                 or not 0 <= checkpoint.window_start <= checkpoint.window_end
-                or checkpoint.complete and checkpoint.cursor is not None):
+                or checkpoint.complete and checkpoint.cursor is not None
+                or checkpoint.watermark is not None and (
+                    type(checkpoint.watermark) is not int
+                    or not 0 <= checkpoint.watermark <= checkpoint.window_end)):
             raise ValueError("invalid sales checkpoint")
         for sale in sales:
             if (sale.source != checkpoint.source
@@ -606,14 +617,18 @@ class FilterStorage:
                       s.occurred_at, s.collection_address, s.marketplace) for s in sales],
                 )
                 conn.execute("""
-                    INSERT INTO sales_checkpoints VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO sales_checkpoints
+                        (source, window_start, window_end, cursor, complete, updated_at,
+                         last_error, watermark)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(source) DO UPDATE SET
                         window_start=excluded.window_start, window_end=excluded.window_end,
                         cursor=excluded.cursor, complete=excluded.complete,
-                        updated_at=excluded.updated_at, last_error=excluded.last_error
+                        updated_at=excluded.updated_at, last_error=excluded.last_error,
+                        watermark=excluded.watermark
                 """, (checkpoint.source, checkpoint.window_start, checkpoint.window_end,
                       checkpoint.cursor, checkpoint.complete, checkpoint.updated_at,
-                      checkpoint.last_error))
+                      checkpoint.last_error, checkpoint.watermark))
                 conn.execute("DELETE FROM completed_sales WHERE occurred_at < ? OR occurred_at > ?",
                              (now - SALES_RETENTION_SECONDS, now))
                 conn.execute("""

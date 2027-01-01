@@ -1,5 +1,8 @@
 # On-chain Sales Implementation Plan
 
+> Исторический план первоначальной реализации. Оконная загрузка/timeout-заметка
+> заменены [планом descending + watermark](2027-01-01-toncenter-desc.md) по 4.txt.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Бесплатная ограниченная история завершённых on-chain покупок с постоянным курсором и честным отображением.

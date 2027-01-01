@@ -103,6 +103,7 @@ class GiftSource(ABC):
 
 
 class SalesSource(Protocol):
+    """Descending raw pages; time bounds filter locally, never in HTTP query."""
     """Separate history capability; a listing source need not provide sales."""
 
     def fetch_sales(

@@ -91,7 +91,7 @@ def test_mixed_malformed_success_page_keeps_sales_and_continuation_uncommitted(s
         lambda r: httpx.Response(200, json=response))))
     with FilterStorage(":memory:") as storage:
         before = SalesCheckpoint("toncenter", timestamp-900, timestamp-300,
-                                 "original", False, timestamp-100)
+                                 "original", False, timestamp-100, watermark=timestamp-900)
         storage.save_sales_page((), before, now=timestamp)
         collector = SalesCollector(source, storage, now_provider=lambda: NOW)
         collector.sync_once()
@@ -154,3 +154,45 @@ def test_long_history_cooldown_defers_without_starving_later_alert_cycles(status
         assert notifications.run_cycle() == 0
         assert starts == [1000.0, 4600.0]
         assert storage.get_sales_checkpoint("toncenter").complete
+
+
+def test_descending_source_storage_replays_new_head_after_finishing_frozen_range():
+    from bot.storage.database import SalesCheckpoint
+    from tests.test_toncenter import Clock, purchase
+
+    timestamp = int(NOW.timestamp())
+    clock = Clock()
+    requests = []
+    pages = iter([
+        {"actions": [purchase(action_id=name, trace_end_utime=timestamp-offset)
+                     for name, offset in (("new", 100), ("inside", 600), ("old", 1100))],
+         "next_cursor": "tail"},
+        {"actions": [purchase(action_id="old", trace_end_utime=timestamp-1100)],
+         "next_cursor": "stop-here"},
+        {"actions": [purchase(action_id="new", trace_end_utime=timestamp-100)],
+         "next_cursor": None},
+    ])
+
+    def handle(request):
+        requests.append(dict(request.url.params))
+        clock.value += 1  # each response arrives after the normal HTTP gate
+        return httpx.Response(200, json=next(pages))
+
+    source = ToncenterSource(client=httpx.Client(transport=httpx.MockTransport(handle)),
+                             clock=clock)
+    with FilterStorage(":memory:") as storage:
+        storage.save_sales_page((), SalesCheckpoint("toncenter", timestamp-900,
+                                timestamp-300, None, False, 0,
+                                watermark=timestamp-300), now=timestamp)
+        sync = SalesCollector(source, storage, now_provider=lambda: NOW, max_pages=2)
+        assert sync.sync_once() == 1
+        state = storage.get_sales_checkpoint("toncenter")
+        assert state.complete and state.watermark == timestamp-300
+        assert [s.action_id for s in storage.list_sales(ADDRESS, now=timestamp)] == ["inside"]
+        later = datetime.fromtimestamp(timestamp+600, timezone.utc)
+        assert SalesCollector(source, storage, now_provider=lambda: later).sync_once() == 1
+        assert {s.action_id for s in storage.list_sales(ADDRESS, now=timestamp+600)} == {"inside", "new"}
+        assert storage.get_sales_checkpoint("toncenter").watermark == timestamp+300
+    assert requests[0] == {"action_type": "nft_purchase", "limit": "100", "sort": "desc"}
+    assert requests[1] == {**requests[0], "cursor": "tail"}
+    assert requests[2] == requests[0]

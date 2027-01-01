@@ -104,7 +104,7 @@ def test_malformed_or_non_ton_purchase_fails_page_closed(field, value):
 
 @pytest.mark.parametrize("field,value", [
     ("trace_id", ""), ("action_id", None), ("trace_end_utime", True),
-    ("trace_end_utime", -1), ("trace_end_utime", 1700000300),
+    ("trace_end_utime", -1), ("trace_end_utime", 2**31),
     ("finality", "unknown"), ("details", None),
 ])
 def test_incomplete_purchase_does_not_allow_cursor_advance(field, value):
@@ -134,11 +134,52 @@ def test_cursor_keeps_same_filter_and_does_not_use_offset():
     request, = requests
     assert str(request.url).startswith("https://toncenter.com/api/v3/actions?")
     assert dict(request.url.params) == {
-        "action_type": "nft_purchase", "start_utime": "1699999900",
-        "end_utime": "1700000100", "limit": "100", "sort": "asc",
+        "action_type": "nft_purchase", "limit": "100", "sort": "desc",
         "cursor": "opaque+/=cursor",
     }
     assert "X-API-Key" not in request.headers
+
+
+def test_client_filters_mixed_times_inclusively_but_reports_raw_page_bounds():
+    actions = [purchase(action_id=name, trace_end_utime=when) for name, when in (
+        ("newer", 1700000300), ("end", 1700000100), ("inside", 1700000000),
+        ("start", 1699999900), ("older", 1699999800),
+    )]
+    page = fetch(source_for(lambda r: httpx.Response(200, json={
+        "actions": actions, "next_cursor": "next",
+    })))
+    assert [sale.action_id for sale in page.sales] == ["end", "inside", "start"]
+    assert page.action_count == 5
+    assert page.newest_utime == 1700000300
+    assert page.oldest_utime == 1699999800
+    assert page.next_cursor == "next"
+
+
+def test_raw_page_times_include_skipped_currency_and_unfinalized_actions():
+    skipped = purchase(trace_end_utime=1700000200)
+    skipped["details"]["currency"] = "USDT"
+    page = fetch(source_for(lambda r: httpx.Response(200, json={
+        "actions": [skipped, purchase(finality="pending", trace_end_utime=1699999800)],
+        "next_cursor": "next",
+    })))
+    assert page.sales == ()
+    assert page.newest_utime == 1700000200
+    assert page.oldest_utime == 1699999800
+
+
+@pytest.mark.parametrize("when", [None, True, "1700000000", -1])
+def test_invalid_raw_time_cannot_mark_skipped_page_older_than_watermark(when):
+    with pytest.raises(SourceParseError):
+        fetch(source_for(lambda r: httpx.Response(200, json={
+            "actions": [purchase(success=False, trace_end_utime=when)],
+        })))
+
+
+def test_malformed_success_outside_local_range_still_rejects_whole_page():
+    with pytest.raises(SourceParseError):
+        fetch(source_for(lambda r: httpx.Response(200, json={
+            "actions": [purchase(), purchase(trace_end_utime=1700000300, success=1)],
+        })))
 
 
 @pytest.mark.parametrize("extra", [
@@ -269,6 +310,26 @@ def test_failure_is_not_returned_as_empty_history(mode):
 
     with pytest.raises(SourceError):
         fetch(source_for(handle))
+
+
+def test_redirect_is_not_followed_even_when_injected_client_enables_redirects():
+    from bot.sources.toncenter import ToncenterSource
+
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(302, headers={"Location": "https://example.org/elsewhere"})
+
+    with httpx.Client(transport=httpx.MockTransport(handle), follow_redirects=True) as client:
+        with pytest.raises(SourceHTTPError):
+            fetch(ToncenterSource(client=client))
+    assert len(requests) == 1
+
+
+def test_oversized_response_cannot_return_partial_sales_or_cursor():
+    with pytest.raises(SourceParseError, match="response too large"):
+        fetch(source_for(lambda r: httpx.Response(200, content=b" " * 4_000_001)))
 
 
 def friendly(raw, tag=0x11):
