@@ -46,6 +46,10 @@
   RED **8 failed** (нет storage.news), GREEN целевые **76 passed**;
   полный **1055 passed in 442.13s**. Reopen, rollback, 200+protected, ошибочный
   SQL и откат часов проверены на временной SQLite; фоновой интеграции ещё нет.
+- Task 3: одна due-страница за tick, локальные чтения/status без HTTP/изменений,
+  сохранённая сводка/retry3600/age86400, проверка после ready/spacing.
+  Missing-service RED → **54 passed** news-тестов; полный **1062 passed in 454.78s**.
+  Worker/router/main пока без новостей; реальных отправок/запросов не было.
 - Попытка свежего baseline pytest не дошла до тестов:
   `/usr/bin/python3: No module named pytest`. Каталога
   `/tmp/opencode/gifts-deps` больше нет, установленной virtualenv в проекте
