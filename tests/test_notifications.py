@@ -128,6 +128,114 @@ def test_first_check_only_indexes_new_filter(tmp_path):
     assert db.count_seen_lots() == 2
 
 
+def test_cycle_timing_measures_work_and_start_interval_not_wall_clock(tmp_path):
+    from tests.conftest import FakeClock
+
+    timer = FakeClock(start=0)
+    wall = Clock(NOW)
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking")
+    source = source_for([])
+    search = source.search_lots
+
+    def slow_search(filters):
+        timer.advance(7)
+        wall.advance(-100)  # NTP changes must not distort duration
+        return search(filters)
+
+    source.search_lots = slow_search
+    svc = NotificationService(source, db, FakeSender(), now_provider=wall,
+                              cycle_clock=timer.clock)
+    assert svc.status_snapshot().last_cycle_seconds is None
+    svc.run_cycle()
+    assert svc.status_snapshot().last_cycle_seconds == 7
+    assert svc.status_snapshot().last_start_interval_seconds is None
+    timer.advance(60)
+    svc.run_cycle()
+    snap = svc.status_snapshot()
+    assert snap.last_cycle_seconds == 7
+    assert snap.last_start_interval_seconds == 67
+    assert snap.interval_seconds == 60
+    assert "Длительность последнего цикла: 7.0 с" in svc.status()
+    assert "Фактический интервал запусков: 67.0 с" in svc.status()
+    svc.pause()
+    timer.advance(500)
+    svc.run_cycle()
+    assert svc.status_snapshot() == snap.__class__(**{**snap.__dict__, "paused": True})
+
+
+def test_failed_cycle_records_duration_without_success_or_overlapping_measurement(tmp_path):
+    from tests.conftest import FakeClock
+
+    timer = FakeClock(start=0)
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking")
+    source = source_for([])
+    svc = NotificationService(source, db, FakeSender(), now_provider=lambda: NOW,
+                              cycle_clock=timer.clock)
+
+    def failed_search(filters):
+        timer.advance(3)
+        assert svc.run_cycle() == 0  # nested/overlapping cycle is not a start
+        timer.advance(4)
+        raise SourceNetworkError("offline")
+
+    source.search_lots = failed_search
+    svc.run_cycle()
+    snap = svc.status_snapshot()
+    assert snap.last_cycle_seconds == 7
+    assert snap.last_start_interval_seconds is None
+    assert snap.last_success_msk is None
+    assert "offline" in snap.last_error
+
+
+def test_queue_oldest_age_is_visible_after_restart_without_running_cycle(tmp_path):
+    clock = Clock(NOW)
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking")
+    svc = service(source_for([]), db, FakeSender(), limit=1, clock=clock)
+    svc.run_cycle()
+    db.mark_sent(marketplace="OTHER", external_id="budget", price_nano=1,
+                 sent_at_epoch=int(NOW.timestamp()))
+    replace_source(svc, source_for(pair("queued")))
+    assert svc.run_cycle() == 0
+    db.close()
+    clock.advance(90)
+    with FilterStorage(tmp_path / "bot.db") as reopened:
+        restarted = service(source_for([]), reopened, FakeSender(), clock=clock)
+        assert restarted.status_snapshot().oldest_pending_age_seconds == 90
+        assert "Самый старый кандидат в очереди: 90 с" in restarted.status()
+        assert reopened.notification_queue_status() == (1, 0)
+
+
+def test_alert_observation_and_get_times_are_not_send_or_formatting_times(tmp_path):
+    clock = Clock(NOW)
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking")
+    sender = FakeSender()
+    svc = service(source_for([]), db, sender, clock=clock)
+    svc.run_cycle()
+    source = source_for(pair())
+    original_collections, original_get = source.list_collections, source.get_lot
+
+    def slow_collections():
+        clock.advance(30)
+        return original_collections()
+
+    def slow_get(market, external):
+        clock.advance(5)
+        return original_get(market, external)
+
+    source.list_collections, source.get_lot = slow_collections, slow_get
+    replace_source(svc, source)
+    assert svc.run_cycle() == 1
+    text = sender.messages[0][0]
+    assert "Наблюдение ботом (UTC): 2026-12-29 12:00:00" in text
+    assert "GET-проверка (UTC): 2026-12-29 12:00:35" in text
+    assert "Возраст кандидата: 35 с" in text
+    assert len(text.encode("utf-16-le")) // 2 <= 4096
+
+
 def test_unknown_model_pairs_are_excluded_from_automatic_notifications(tmp_path):
     db = storage(tmp_path)
     db.add_filter("Xmas Stocking")
