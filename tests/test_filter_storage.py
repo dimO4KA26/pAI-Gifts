@@ -253,6 +253,23 @@ class TestSeenLots:
 
 
 class TestObservedPrices:
+    def test_old_automatic_acknowledgement_preserves_new_generation(self, storage):
+        db = storage
+        db.observe_lot("MRKT", "gift", 10, observed_at_epoch=1, baseline=True)
+        db.observe_lot("MRKT", "gift", 8, observed_at_epoch=2)
+        db.enqueue_notification("MRKT", "gift", 8, payload="old")
+        generation = db.list_pending_notifications()[0]["generation"]
+        db.observe_lot("MRKT", "gift", 10, observed_at_epoch=3)
+        db.observe_lot("MRKT", "gift", 8, observed_at_epoch=4)
+        db.enqueue_notification("MRKT", "gift", 8, payload="new")
+        db.mark_sent(marketplace="MRKT", external_id="gift", price_nano=8,
+                     sent_at_epoch=5, generation=generation)
+        assert db.is_new_lot("MRKT", "gift", 8)
+        pending = db.list_pending_notifications()
+        assert len(pending) == 1
+        assert pending[0]["payload"] == "new"
+        assert db.count_sent_since(0) == 1  # the old send did occur
+
     def test_every_drop_relative_to_last_observation_survives_restart(self, db_path):
         ton = 1_000_000_000
         with FilterStorage(db_path) as db:

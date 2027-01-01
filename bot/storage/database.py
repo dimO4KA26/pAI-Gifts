@@ -442,6 +442,13 @@ class FilterStorage:
                 self._connection.execute(_CREATE_SCAN_RULES_SQL)
                 self._connection.execute(_CREATE_OBSERVATIONS_SQL)
                 self._connection.execute(_CREATE_OUTBOX_SQL)
+                outbox_columns = {
+                    row["name"] for row in self._connection.execute("PRAGMA table_info(notification_outbox)")
+                }
+                if "origins" not in outbox_columns:
+                    self._connection.execute(
+                        "ALTER TABLE notification_outbox ADD COLUMN origins TEXT NOT NULL DEFAULT '[]'"
+                    )
                 # One-time copy preserves the pre-migration hourly budget.
                 deliveries_exist = self._connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table'"
@@ -660,15 +667,33 @@ class FilterStorage:
                         (price, timestamp, timestamp, int(price < row["price_nano"]), market, external),
                     )
 
+    def observation_generation(self, marketplace: str, external_id: str, price_nano: int) -> Optional[int]:
+        with self._lock:
+            row = self._ensure_open().execute(
+                "SELECT generation FROM lot_observations"
+                " WHERE marketplace=? AND external_id=? AND price_nano=?",
+                (marketplace, external_id, price_nano),
+            ).fetchone()
+            return int(row["generation"]) if row else None
+
     @staticmethod
-    def _ack_observation(connection, market, external, price) -> None:
+    def _ack_observation(connection, market, external, price, generation=None) -> None:
+        if generation is None:
+            row = connection.execute(
+                "SELECT generation FROM lot_observations"
+                " WHERE marketplace=? AND external_id=? AND price_nano=?", (market, external, price),
+            ).fetchone()
+            if row is None:
+                return
+            generation = row["generation"]
         connection.execute(
             "UPDATE lot_observations SET pending=0"
-            " WHERE marketplace=? AND external_id=? AND price_nano=?", (market, external, price),
+            " WHERE marketplace=? AND external_id=? AND price_nano=? AND generation=?",
+            (market, external, price, generation),
         )
         connection.execute(
-            "DELETE FROM notification_outbox WHERE marketplace=? AND external_id=? AND price_nano=?",
-            (market, external, price),
+            "DELETE FROM notification_outbox WHERE marketplace=? AND external_id=?"
+            " AND price_nano=? AND generation=?", (market, external, price, generation),
         )
 
     def enqueue_notification(
@@ -688,20 +713,38 @@ class FilterStorage:
                 if row is None or row["price_nano"] != key[2] or not row["pending"]:
                     return True  # no undelivered event
                 existing = connection.execute(
-                    "SELECT 1 FROM notification_outbox WHERE marketplace=? AND external_id=?"
+                    "SELECT * FROM notification_outbox WHERE marketplace=? AND external_id=?"
                     " AND generation=?", (*key[:2], row["generation"]),
                 ).fetchone()
+                origins = self.notification_origins(dict(existing)) if existing else []
+                for kind, origin_id in (("filter", filter_id), ("scan", scan_rule_id)):
+                    if origin_id is not None and (kind, origin_id) not in origins:
+                        origins.append((kind, origin_id))
                 if existing:
+                    connection.execute(
+                        "UPDATE notification_outbox SET origins=? WHERE id=?",
+                        (json.dumps(origins), existing["id"]),
+                    )
                     return True
                 if connection.execute("SELECT COUNT(*) FROM notification_outbox").fetchone()[0] >= limit:
                     return False
                 connection.execute(
                     "INSERT INTO notification_outbox"
-                    " (marketplace, external_id, price_nano, generation, detected_at, payload, filter_id, scan_rule_id)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (*key, row["generation"], row["detected_at"], payload, filter_id, scan_rule_id),
+                    " (marketplace, external_id, price_nano, generation, detected_at, payload, filter_id, scan_rule_id, origins)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (*key, row["generation"], row["detected_at"], payload, filter_id, scan_rule_id,
+                     json.dumps(origins)),
                 )
                 return True
+
+    @staticmethod
+    def notification_origins(row: dict) -> list[tuple[str, int]]:
+        origins = [tuple(origin) for origin in json.loads(row["origins"])]
+        # Preserve pending rows written before the origins migration.
+        for kind, field in (("filter", "filter_id"), ("scan", "scan_rule_id")):
+            if row[field] is not None and (kind, row[field]) not in origins:
+                origins.append((kind, row[field]))
+        return origins
 
     def list_pending_notifications(self) -> list[dict]:
         with self._lock:
@@ -712,6 +755,66 @@ class FilterStorage:
                 " ORDER BY q.id"
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def claim_notification(self, notification_id: int, generation: int, *, owner: object) -> bool:
+        """Validate durable eligibility and take the in-process claim atomically."""
+        with self._lock:
+            row = self._ensure_open().execute(
+                "SELECT q.marketplace, q.external_id, q.price_nano"
+                " FROM notification_outbox q JOIN lot_observations o"
+                " ON q.marketplace=o.marketplace AND q.external_id=o.external_id"
+                " WHERE q.id=? AND q.generation=? AND o.generation=q.generation"
+                " AND o.price_nano=q.price_nano AND o.pending=1",
+                (notification_id, generation),
+            ).fetchone()
+            return row is not None and self.claim_deal(
+                row["marketplace"], row["external_id"], row["price_nano"], owner=owner,
+            )
+
+    def refresh_notification(
+        self, notification_id: int, generation: int, *, price_nano: int,
+        observed_at_epoch: int, payload: str, retain_on_drop: bool,
+    ) -> bool:
+        """Record an identified GET atomically; True only if event is unchanged.
+
+        A cheaper otherwise identical candidate remains in the same bounded
+        slot as a new generation. Rises/changed attributes await fresh selection.
+        A stale GET cannot overwrite observations made while it was in flight.
+        """
+        price = _validate_price_nano(price_nano)
+        timestamp = _validate_sqlite_integer(observed_at_epoch, "observed_at_epoch")
+        with self._lock:
+            connection = self._ensure_open()
+            with connection:
+                row = connection.execute(
+                    "SELECT q.* FROM notification_outbox q JOIN lot_observations o"
+                    " ON q.marketplace=o.marketplace AND q.external_id=o.external_id"
+                    " WHERE q.id=? AND q.generation=? AND o.generation=q.generation AND o.pending=1",
+                    (notification_id, generation),
+                ).fetchone()
+                if row is None:
+                    return False
+                if price == row["price_nano"]:
+                    connection.execute(
+                        "UPDATE lot_observations SET observed_at=? WHERE marketplace=? AND external_id=?",
+                        (timestamp, row["marketplace"], row["external_id"]),
+                    )
+                    return True
+                lower = price < row["price_nano"]
+                connection.execute(
+                    "UPDATE lot_observations SET price_nano=?, observed_at=?, detected_at=?,"
+                    " generation=generation+1, pending=? WHERE marketplace=? AND external_id=?",
+                    (price, timestamp, timestamp, int(lower), row["marketplace"], row["external_id"]),
+                )
+                if lower and retain_on_drop:
+                    connection.execute(
+                        "UPDATE notification_outbox SET price_nano=?, generation=generation+1,"
+                        " detected_at=?, payload=? WHERE id=?", (price, timestamp, payload, notification_id),
+                    )
+                else:
+                    connection.execute("DELETE FROM notification_outbox WHERE id=?", (notification_id,))
+                    connection.execute("UPDATE notification_queue_stats SET discarded=discarded+1 WHERE id=1")
+                return False
 
     def discard_notification(self, notification_id: int, *, acknowledge: bool = False) -> None:
         """Remove obsolete/expired event with a persistent visible counter."""
@@ -745,6 +848,7 @@ class FilterStorage:
         marketplace: str,
         external_id: str,
         price_nano: int,
+        generation: Optional[int] = None,
     ) -> bool:
         """Проверить лот и, если он новый, отметить замеченным — одним шагом.
 
@@ -766,10 +870,12 @@ class FilterStorage:
             connection = self._ensure_open()
             with connection:
                 observed = connection.execute(
-                    "SELECT 1 FROM lot_observations WHERE marketplace=? AND external_id=?",
+                    "SELECT generation FROM lot_observations WHERE marketplace=? AND external_id=?",
                     (clean_market, clean_external),
                 ).fetchone()
                 if observed:
+                    if generation is not None and generation != observed["generation"]:
+                        return False
                     if not self.is_new_lot(clean_market, clean_external, clean_price):
                         return False
                     connection.execute(
@@ -777,7 +883,7 @@ class FilterStorage:
                         " (marketplace, external_id, price_nano, filter_id, seen_at) VALUES (?, ?, ?, ?, ?)",
                         (clean_market, clean_external, clean_price, clean_filter_id, _now_text()),
                     )
-                    self._ack_observation(connection, clean_market, clean_external, clean_price)
+                    self._ack_observation(connection, clean_market, clean_external, clean_price, generation)
                     return True
                 row = connection.execute(
                     "SELECT MIN(price_nano) AS min_price FROM seen_lots"
@@ -931,6 +1037,7 @@ class FilterStorage:
         price_nano: int,
         sent_at_epoch: int,
         filter_id: Optional[int] = None,
+        generation: Optional[int] = None,
     ) -> None:
         """Сохранить факт успешной отправки и обновить минимум замеченной цены.
 
@@ -965,7 +1072,7 @@ class FilterStorage:
                 connection.execute(
                     "INSERT INTO notification_deliveries (sent_at) VALUES (?)", (clean_sent_at,),
                 )
-                self._ack_observation(connection, clean_market, clean_external, clean_price)
+                self._ack_observation(connection, clean_market, clean_external, clean_price, generation)
 
     def is_sent(self, marketplace: str, external_id: str, price_nano: int) -> bool:
         with self._lock:

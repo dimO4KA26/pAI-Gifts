@@ -11,7 +11,7 @@ import json
 import logging
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional, Protocol
 
@@ -281,7 +281,7 @@ class NotificationService:
                 break
             subject = deal.subject
             # Avoid repeating floor/bid queries while the same event waits.
-            if self._already_queued(subject):
+            if self._already_queued(subject, filter_id=saved.id):
                 continue
             reply = self._format(deal, self._now())
             self._enqueue(subject, Reply(text=f"{reply.text}\n\n{sample}", buttons=reply.buttons),
@@ -350,13 +350,29 @@ class NotificationService:
                 self._enqueue(lot, format_scan_hit(hit), issues, scan_rule_id=rule.id)
         return sent
 
-    def _already_queued(self, lot) -> bool:
-        return any(
+    def _already_queued(self, lot, **origin) -> bool:
+        queued = any(
             row["marketplace"] == lot.marketplace and row["external_id"] == lot.external_id
             and row["price_nano"] == lot.price_nano
             and row["generation"] == row["current_generation"]
             for row in self._storage.list_pending_notifications()
         )
+        if queued:
+            # Register every qualifying rule without repeating formatting/GETs.
+            self._storage.enqueue_notification(
+                lot.marketplace, lot.external_id, lot.price_nano, payload="", **origin,
+            )
+        return queued
+
+    def _has_active_origin(self, row) -> bool:
+        for kind, origin_id in self._storage.notification_origins(row):
+            if kind == "filter" and self._storage.get_filter(origin_id) is not None:
+                return True
+            if kind == "scan":
+                rule = self._storage.get_scan_rule(origin_id)
+                if rule is not None and rule.enabled:
+                    return True
+        return False
 
     def _enqueue(self, lot, reply: Reply, issues: _CycleIssues, **origin) -> None:
         # Bounded UTF-16 snapshot leaves room for age + mandatory disclaimer.
@@ -364,11 +380,17 @@ class NotificationService:
         payload = json.dumps({
             "text": text,
             "buttons": [{"text": button.text, "url": button.url} for button in reply.buttons],
+            "lot_identity": self._lot_identity(lot),
         }, ensure_ascii=False)
         if not self._storage.enqueue_notification(
             lot.marketplace, lot.external_id, lot.price_nano, payload=payload, **origin,
         ):
             issues.errors.append("Очередь заполнена (1000); кандидат не подтверждён доставленным")
+
+    @staticmethod
+    def _lot_identity(lot) -> dict:
+        data = asdict(lot)
+        return {name: data[name] for name in ("collection", "model", "backdrop", "symbol", "number")}
 
     def _drain_outbox(self, issues: _CycleIssues) -> int:
         sent = 0
@@ -377,12 +399,7 @@ class NotificationService:
                 break
             key = row["marketplace"], row["external_id"], row["price_nano"]
             age = max(0, int(self._now().timestamp()) - row["detected_at"])
-            active = True
-            if row["filter_id"] is not None:
-                active = self._storage.get_filter(row["filter_id"]) is not None
-            if row["scan_rule_id"] is not None:
-                rule = self._storage.get_scan_rule(row["scan_rule_id"])
-                active = rule is not None and rule.enabled
+            active = self._has_active_origin(row)
             if (not active or age > OUTBOX_MAX_AGE_SECONDS or not row["pending"]
                     or row["generation"] != row["current_generation"]):
                 self._storage.discard_notification(row["id"], acknowledge=True)
@@ -392,7 +409,7 @@ class NotificationService:
             if self._storage.count_sent_since(int(self._now().timestamp()) - 3600) >= self._settings.max_per_hour:
                 continue  # still expire obsolete items, but no further GETs
             owner = object()
-            if not self._storage.claim_deal(*key, owner=owner):
+            if not self._storage.claim_notification(row["id"], row["generation"], owner=owner):
                 continue
             try:
                 if self._is_paused() or self._is_stopped():
@@ -414,18 +431,19 @@ class NotificationService:
                     continue
                 if self._is_paused() or self._is_stopped():
                     break
-                if (fresh.marketplace, fresh.external_id, fresh.price_nano) != key:
-                    # Keep the event for a later search reconciliation/TTL.
-                    # A changed GET is not a successful delivery.
+                if (fresh.marketplace, fresh.external_id) != key[:2]:
                     continue
                 payload = json.loads(row["payload"])
+                same_attributes = payload.get("lot_identity") == self._lot_identity(fresh)
+                if fresh.price_nano != key[2]:
+                    payload["get_price_nano"] = fresh.price_nano
+                if not self._storage.refresh_notification(
+                    row["id"], row["generation"], price_nano=fresh.price_nano,
+                    observed_at_epoch=int(self._now().timestamp()),
+                    payload=json.dumps(payload, ensure_ascii=False), retain_on_drop=same_attributes,
+                ):
+                    continue
                 buttons = tuple(Button(**button) for button in payload["buttons"])
-                delay = "уведомление задержано; " if age else ""
-                suffix = (
-                    f"\n\nВозраст кандидата: {age} с; {delay}"
-                    "сравнения — снимок на момент обнаружения. Свежесть кэша источника неизвестна."
-                    "\n⚠️ Маржа неизвестна: цены объявлений до комиссий, без истории продаж."
-                )
                 if self._is_paused() or self._is_stopped():
                     break
                 if self._last_delivery_attempt is not None:
@@ -434,9 +452,24 @@ class NotificationService:
                         break
                 if self._is_paused() or self._is_stopped():
                     break
+                if not self._storage.claim_notification(row["id"], row["generation"], owner=owner):
+                    continue
+                age = max(0, int(self._now().timestamp()) - row["detected_at"])
+                if age > OUTBOX_MAX_AGE_SECONDS or not self._has_active_origin(row):
+                    self._storage.discard_notification(row["id"], acknowledge=True)
+                    continue
+                delay = "уведомление задержано; " if age else ""
+                suffix = (
+                    f"\n\nВозраст кандидата: {age} с; {delay}"
+                    "сравнения — снимок на момент обнаружения. Свежесть кэша источника неизвестна."
+                    "\n⚠️ Маржа неизвестна: цены объявлений до комиссий, без истории продаж."
+                )
                 self._last_delivery_attempt = self._delivery_clock()
                 try:
-                    delivered = self._sender.send(payload["text"] + suffix, buttons)
+                    prefix = ""
+                    if "get_price_nano" in payload:
+                        prefix = f"GET-цена: {format_ton(fresh.price_nano)} TON\nИсходный снимок (до изменения цены):\n"
+                    delivered = self._sender.send(prefix + payload["text"] + suffix, buttons)
                 except Exception as exc:
                     issues.delivery_failures += 1
                     issues.errors.append(f"доставка {key[1]}: {exc}")
@@ -448,6 +481,7 @@ class NotificationService:
                 self._storage.mark_sent(
                     marketplace=key[0], external_id=key[1], price_nano=key[2],
                     sent_at_epoch=int(self._now().timestamp()), filter_id=row["filter_id"],
+                    generation=row["generation"],
                 )
                 sent += 1
             finally:

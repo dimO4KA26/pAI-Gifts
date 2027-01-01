@@ -97,6 +97,7 @@ class FilterDeal:
     subject: Lot
     next_lot: Lot
     difference_percent: Decimal
+    generation: Optional[int] = None
 
     @property
     def difference_text(self) -> str:
@@ -498,6 +499,9 @@ class FilterService:
                     subject=subject,
                     next_lot=next_lot,
                     difference_percent=difference,
+                    generation=self._storage.observation_generation(
+                        subject.marketplace, subject.external_id, subject.price_nano,
+                    ),
                 )
             )
         return deals
@@ -515,6 +519,7 @@ class FilterService:
                 marketplace=deal.subject.marketplace,
                 external_id=deal.subject.external_id,
                 price_nano=deal.subject.price_nano,
+                generation=deal.generation,
             )
 
     def _load_lot_sample(self, saved_filter: SavedFilter):
