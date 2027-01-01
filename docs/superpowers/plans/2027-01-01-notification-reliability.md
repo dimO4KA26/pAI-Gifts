@@ -55,4 +55,14 @@
 - [x] GREEN: Thermos tests, full suite; retain all existing Retry-After cap/date/slow-response regressions.
 - [x] Document actual timing, lock scope, one Oracle service/working directory, no uvicorn/gunicorn workers, unknown cache freshness and unchanged crash window. Update progress.
 - [x] Run full pytest, compileall, node --check, bash -n, range diff --check; obtain independent read-only whole-branch review and fix Important issues test-first.
-- [ ] Commit, push only feature branch, create PR against main, verify PR head/tree and refresh a verified full-history recovery bundle. Do not merge or start PR 4.
+- [x] Commit, push only feature branch, create PR against main, verify PR head/tree and refresh a verified full-history recovery bundle. Do not merge or start PR 4.
+
+## Execution outcome
+
+Task 1: `381254b` (lock, main integration, subprocess crash regression).
+Task 2: `b1dcf53` (cycle/queue measurements and UTC timestamps).
+Task 3: `977aa2b` (shared cooldown), `64f52e5` (review record).
+Independent read-only review: Critical 0, Important 0, Minor 1; 838 passed
+in 40.96s. Deferred minor: lock-acquisition filesystem errors fail closed but
+escape friendly startup diagnostics. Final author suite: 838 passed in 40.06s;
+syntax/range checks exit 0. PR #18 published; only owner merges. No PR 4 work.

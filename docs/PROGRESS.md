@@ -41,7 +41,13 @@
   до SQLite/HTTP, но диагностика хуже; нужны отдельные регрессии и обработчик
   ошибок именно захвата lock, без продолжения незаблокированного запуска.
   Блокирующих исправлений по ревью нет; повторное ревью не требовалось.
-  Публикация своей ветки/PR выполняется, main не меняется.
+  Финальный прогон перед push — **838 passed in 40.06s**; compileall,
+  node --check, bash -n и range diff --check — exit 0.
+- Ветка `pr3-notification-reliability` успешно отправлена; создан **PR #18**:
+  https://github.com/dimO4KA26/pAI-Gifts/pull/18. Minor явно указан в описании.
+  `main` не менялся, PR не сливался; PR 4 ждёт merge владельцем.
+  Recovery bundle `/workspace/pAI-Gifts-pr3.bundle` обновляется после
+  финального коммита публикации; инструкция `/workspace/pAI-Gifts-pr3-RECOVERY.md`.
 - Не проверено: живые Oracle/RAM, Telegram/Thermos, реальные Flood-wait,
   Windows msvcrt и длительная нагрузка. Блокировка не защищает от отдельной
   копии проекта с другой БД и тем же токеном. Окно повтора Telegram/SQLite
