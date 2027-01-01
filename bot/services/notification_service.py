@@ -108,6 +108,7 @@ class NotificationService:
         delivery_wait: Optional[Callable[[float], bool]] = None,
         cycle_clock: Callable[[], float] = time.monotonic,
         sales_collector: Optional[SalesCollector] = None,
+        news_service=None,
     ) -> None:
         self._owner_id = owner_id
         if settings.interval_seconds <= 0:
@@ -132,6 +133,9 @@ class NotificationService:
         self._state_lock = threading.Lock()
         self._stop_event = stop_event if stop_event is not None else threading.Event()
         self._sales_collector = sales_collector
+        self._news = news_service
+        if self._news is not None:
+            self._news.set_stop_event(self._stop_event)
         if self._sales_collector is not None:
             self._sales_collector.set_stop_event(self._stop_event)
         self._delivery_clock = delivery_clock
@@ -189,6 +193,11 @@ class NotificationService:
                 self._sales_collector.stop()
             except Exception:
                 logger.exception("не удалось прервать on-chain history")
+        if self._news is not None:
+            try:
+                self._news.stop()
+            except Exception:
+                logger.exception("не удалось прервать news reader")
 
     def wait_interval(self) -> bool:
         """Ждать следующего цикла, пробуждаясь сразу при остановке."""
@@ -266,6 +275,19 @@ class NotificationService:
                     self._failure_warning_sent = False
                 if not issues.errors:
                     self._last_success = self._now()
+                # News are isolated, last, and never counted as lot deliveries.
+                if self._news is not None and not self._is_paused() and not self._is_stopped():
+                    try:
+                        if not self._news.has_pending:
+                            self._news.sync_once()
+                        if not self._is_paused() and not self._is_stopped():
+                            self._news.deliver(
+                                self._send_news if self._sender is not None else None,
+                                ready=self._delivery_ready,
+                            )
+                    except Exception as error:
+                        self._news.note_error(error)
+                        logger.exception("news failed independently of alerts")
                 return sent
             except Exception as exc:
                 self._last_error = str(exc)
@@ -495,11 +517,7 @@ class NotificationService:
                 buttons = tuple(Button(**button) for button in payload["buttons"])
                 if self._is_paused() or self._is_stopped():
                     break
-                if self._last_delivery_attempt is not None:
-                    remaining = 1.0 - (self._delivery_clock() - self._last_delivery_attempt)
-                    if remaining > 0 and self._delivery_wait(remaining):
-                        break
-                if self._is_paused() or self._is_stopped():
+                if not self._delivery_ready():
                     break
                 if not self._storage.claim_notification(row["id"], row["generation"], owner=owner):
                     continue
@@ -609,15 +627,29 @@ class NotificationService:
         button = lot_button(lot)
         return Reply(text=text, buttons=(button,) if button else ())
 
+    def _delivery_ready(self) -> bool:
+        if self._sender is None or self._is_paused() or self._is_stopped():
+            return False
+        if self._last_delivery_attempt is not None:
+            remaining = 1.0 - (self._delivery_clock() - self._last_delivery_attempt)
+            if remaining > 0 and self._delivery_wait(remaining):
+                return False
+        return not self._is_paused() and not self._is_stopped()
+
+    def _send_news(self, text, buttons):
+        self._last_delivery_attempt = self._delivery_clock()
+        return self._sender.send(text, buttons)
+
     def _warn_on_long_failure(self) -> None:
         if self._sender is None or self._is_paused() or self._is_stopped():
             return
         if self._consecutive_failures >= SOURCE_FAILURE_THRESHOLD and not self._failure_warning_sent:
             # Предупреждение — тоже send(): пауза должна остановить его
             # непосредственно перед вызовом, а не только в начале цикла.
-            if self._is_paused() or self._is_stopped():
+            if not self._delivery_ready():
                 return
             try:
+                self._last_delivery_attempt = self._delivery_clock()
                 delivered = self._sender.send(
                     f"⚠️ Thermos не отвечает {SOURCE_FAILURE_THRESHOLD} цикла подряд. "
                     f"Последняя ошибка: {self._last_error}", ()
@@ -714,7 +746,8 @@ class NotificationService:
             "Наблюдение ботом — обработка выборки; свежесть кэша источника неизвестна. "
             "Исчезновение лота не доказывает продажу."
             "\n" + (self._sales_collector.status_text() if self._sales_collector is not None
-                     else "Сбор TON Center выключен.")
+                      else "Сбор TON Center выключен.")
+            + ("\n" + self._news.status_text(paused=snap.paused) if self._news is not None else "")
         )
 
     def test_reply(self) -> Reply:

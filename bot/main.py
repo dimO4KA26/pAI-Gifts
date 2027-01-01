@@ -161,6 +161,7 @@ def _run_configured(token: str, owner_id_text: Optional[str], auth_key: Optional
     from bot.services.monochrome_catalog import MonochromeSyncer
     from bot.services.scanner_service import ScannerService
     from bot.services.sales_service import SalesCollector, SalesService
+    from bot.services.news_service import NewsService
     from bot.sources.thermos import ThermosSource
     from bot.storage.database import FilterStorage
     from bot.telegram.app import run_bot
@@ -177,6 +178,7 @@ def _run_configured(token: str, owner_id_text: Optional[str], auth_key: Optional
 
     source = None
     history_source = None
+    news_source = None
     source_close_called = False
 
     def close_source() -> None:
@@ -185,7 +187,7 @@ def _run_configured(token: str, owner_id_text: Optional[str], auth_key: Optional
         if source_close_called:
             return
         source_close_called = True
-        for resource in (history_source, source):
+        for resource in (news_source, history_source, source):
             if resource is not None:
                 try:
                     resource.close()
@@ -210,6 +212,10 @@ def _run_configured(token: str, owner_id_text: Optional[str], auth_key: Optional
         monochrome_syncer = MonochromeSyncer(storage)
         notifications = None
         sales_collector = None
+        news_service = NewsService(storage)
+        news_setting = (os.getenv("NEWS_ENABLED") or "").strip()
+        if news_setting not in ("", "0", "1"):
+            print("ВНИМАНИЕ: NEWS_ENABLED должен быть 0 или 1 — радар новостей выключен.")
         sales_setting = (os.getenv("TONCENTER_ENABLED") or "").strip()
         if sales_setting not in ("", "0", "1"):
             print("ВНИМАНИЕ: TONCENTER_ENABLED должен быть 0 или 1 — сбор истории выключен.")
@@ -230,14 +236,22 @@ def _run_configured(token: str, owner_id_text: Optional[str], auth_key: Optional
 
                     history_source = ToncenterSource()
                     sales_collector = SalesCollector(history_source, storage)
+                if news_setting == "1":
+                    from bot.sources.news import NewsSource
+
+                    news_source = NewsSource()
+                    news_service = NewsService(storage, news_source)
                 notifications = NotificationService(
                     source, storage, None, settings=NotificationSettings(interval, max_hour),
                     owner_id=access.owner_id,
                     scanner=scanner_service,
                     sales_collector=sales_collector,
+                    news_service=news_service,
                 )
         if sales_setting == "1" and sales_collector is None:
             print("ВНИМАНИЕ: TONCENTER_ENABLED=1, но автоцикл не запущен — сбор истории выключен.")
+        if news_setting == "1" and news_source is None:
+            print("ВНИМАНИЕ: NEWS_ENABLED=1, но автоцикл не запущен — радар новостей выключен.")
         sales_service = SalesService(storage, sales_collector)
         gift_service = GiftService(source)
         mini_app_url: Optional[str] = None
@@ -275,6 +289,7 @@ def _run_configured(token: str, owner_id_text: Optional[str], auth_key: Optional
             scanner_service=scanner_service,
             monochrome_syncer=monochrome_syncer,
             sales_service=sales_service,
+            news_service=news_service,
         )
 
         try:

@@ -50,6 +50,15 @@
   сохранённая сводка/retry3600/age86400, проверка после ready/spacing.
   Missing-service RED → **54 passed** news-тестов; полный **1062 passed in 454.78s**.
   Worker/router/main пока без новостей; реальных отправок/запросов не было.
+- Task 4: optional news последним в worker, общий spacing с лотами/warning,
+  pause/stop, локальные owner-only `/news`/status/help, NEWS_ENABLED и cleanup.
+  RED **15 failed**, GREEN целевые **80 passed**; первое полное выявило
+  превышение help-лимита (1 failed/1078 passed), сокращены инструкции без
+  потери оговорок. Итог полного набора **1079 passed in 494.62s**.
+- Live smoke реального news adapter: по одному запросу к четырём разрешённым
+  preview, каждый распознал **20 постов/20 дат**, 0.422/0.170/0.865/0.145s.
+  Последние видимые даты по-прежнему Telegram август, остальные декабрь.
+  Это не проверка полноты/долгой работы; никаких Telegram send/личных сессий.
 - Попытка свежего baseline pytest не дошла до тестов:
   `/usr/bin/python3: No module named pytest`. Каталога
   `/tmp/opencode/gifts-deps` больше нет, установленной virtualenv в проекте

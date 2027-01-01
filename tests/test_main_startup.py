@@ -19,6 +19,72 @@ from bot.telegram.app import run_bot
 FAKE_TOKEN = "123456:" + "A" * 24
 
 
+@pytest.mark.parametrize("setting", [None, "", "0", "true", "invalid"])
+def test_disabled_news_does_not_allocate_reader(startup_env, monkeypatch, setting):
+    if setting is None:
+        monkeypatch.delenv("NEWS_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("NEWS_ENABLED", setting)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("disabled news allocated HTTP reader")
+
+    monkeypatch.setattr("bot.sources.news.NewsSource", unexpected)
+
+    def polling(**kwargs):
+        assert "выключен" in kwargs["service"].handle_message("/news", 424242)
+        return 0
+
+    monkeypatch.setattr("bot.telegram.app.run_bot", polling)
+    assert bot_main.main() == 0
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_enabled_news_wired_and_cleanup_once(startup_env, monkeypatch, failure):
+    monkeypatch.setenv("NEWS_ENABLED", "1")
+    closed = []
+
+    class Source:
+        def set_stop_event(self, event):
+            self.event = event
+
+        def close(self):
+            closed.append(1)
+
+    monkeypatch.setattr("bot.sources.news.NewsSource", Source)
+
+    def polling(**kwargs):
+        news = kwargs["service"]._news
+        assert news is kwargs["notifications"]._news
+        assert news._source.event is kwargs["notifications"].stop_event
+        if failure:
+            raise RuntimeError("polling failed")
+        kwargs["close_service"]()
+        return 0
+
+    monkeypatch.setattr("bot.telegram.app.run_bot", polling)
+    if failure:
+        with pytest.raises(RuntimeError):
+            bot_main.main()
+    else:
+        assert bot_main.main() == 0
+    assert closed == [1]
+
+
+@pytest.mark.parametrize("bad_config", ["owner", "interval"])
+def test_news_without_auto_cycle_never_allocates_reader(startup_env, monkeypatch, capsys, bad_config):
+    monkeypatch.setenv("NEWS_ENABLED", "1")
+    monkeypatch.setenv("OWNER_ID" if bad_config == "owner" else "CHECK_INTERVAL_SECONDS", "bad")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("news with no worker must not allocate HTTP reader")
+
+    monkeypatch.setattr("bot.sources.news.NewsSource", unexpected)
+    monkeypatch.setattr("bot.telegram.app.run_bot", lambda **kwargs: 0)
+    assert bot_main.main() == 0
+    assert "NEWS_ENABLED=1" in capsys.readouterr().out
+
+
 @pytest.fixture
 def startup_env(monkeypatch, tmp_path: Path):
     monkeypatch.chdir(tmp_path)
