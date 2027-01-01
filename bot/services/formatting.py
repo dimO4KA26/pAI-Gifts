@@ -18,6 +18,21 @@ from bot.sources.models import CollectionAttributes, Lot, SearchResult
 SEARCH_LIMIT = 10
 
 TELEGRAM_MAX_LENGTH = 4096
+
+
+def utf16_length(text: str) -> int:
+    """Telegram counts UTF-16 units, not Python codepoints."""
+    return len(text.encode("utf-16-le", errors="replace")) // 2
+
+
+def clip_utf16(text: str, limit: int) -> str:
+    if utf16_length(text) <= limit:
+        return text
+    if limit <= 0:
+        return ""
+    return text.encode("utf-16-le", errors="replace")[:2*(limit-1)].decode("utf-16-le", errors="ignore") + "…"
+
+
 _TRUNCATION_SUFFIX = "\n\n… (ответ обрезан под лимит Telegram)"
 
 # Обязательная оговорка в КАЖДОМ ответе /deal (задача 5). Без неё ответ
