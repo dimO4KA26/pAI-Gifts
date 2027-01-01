@@ -38,6 +38,9 @@
   исходный снимок outbox при reopen/понижении GET-цены; FIFO/TTL без изменений.
   RED **8 failed**, после реализации/уточнения пустой истории полный
   **999 passed in 35.57s**; range diff check exit 0. Ревью ещё не проводилось.
+- README/API TON Center уточнены; прежний статус Draft PR 4 в README заменён
+  фактическим merge #19. Перед ревью compileall, node --check, bash -n,
+  range diff --check — exit 0. Task 3 завершён целевыми **112 passed**.
 
 ### PR 4 — ограниченная on-chain история (слит в PR #19)
 
