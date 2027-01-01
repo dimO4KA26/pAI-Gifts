@@ -254,6 +254,9 @@ class ScanResult:
     pages_visited: int
     max_pages: int
     per_page: int
+    # Full local sample, including lots rejected by scoring/budget. A rise
+    # outside the alert budget must still advance the observed price baseline.
+    observed_lots: tuple[Lot, ...] = ()
 
 
 def options_from_rule(rule: SavedScanRule) -> ScanOptions:
@@ -606,6 +609,7 @@ class ScannerService:
             pages_visited=loaded.pages_visited,
             max_pages=effective_pages,
             per_page=self._per_page,
+            observed_lots=tuple(unique_lots),
         )
 
     def run_scans(

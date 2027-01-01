@@ -330,6 +330,277 @@ def test_hour_limit_survives_reopen(tmp_path):
     assert svc2.run_cycle() == 1
 
 
+def test_every_observed_drop_including_a_previously_sent_price(tmp_path):
+    ton = 1_000_000_000
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking", model="Snow")
+    sender = FakeSender()
+    svc = service(source_for(pair(cheap_price=10 * ton)), db, sender)
+    assert svc.run_cycle() == 0
+    results = []
+    for price in (8, 10, 9, 9, 10, 8, 8):
+        replace_source(svc, source_for(pair(cheap_price=price * ton)))
+        results.append(svc.run_cycle())
+    assert results == [1, 0, 1, 0, 0, 1, 0]
+    assert len(sender.messages) == 3
+    assert db.count_sent_since(int(NOW.timestamp()) - 3600) == 3
+
+
+def test_outbox_survives_restart_and_search_page_omission(tmp_path):
+    clock = Clock(NOW)
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking", model="Snow")
+    sender = FakeSender()
+    svc = service(source_for(pair()), db, sender, limit=1, clock=clock)
+    assert svc.run_cycle() == 0
+    db.mark_sent(marketplace="OTHER", external_id="budget", price_nano=1,
+                 sent_at_epoch=int(NOW.timestamp()))
+    candidate, expensive = pair("queued", 6_000_000_000, number=7)
+    replace_source(svc, source_for([candidate, expensive]))
+    assert svc.run_cycle() == 0
+    assert "В очереди: 1" in svc.status()
+    db.close()
+    clock.advance(3601)
+    with FilterStorage(tmp_path / "bot.db") as reopened:
+        source = source_for([])  # absent from search is NOT evidence of sale
+        source.lots[(candidate.marketplace, candidate.external_id)] = candidate
+        restarted = service(source, reopened, sender, limit=1, clock=clock)
+        assert restarted.run_cycle() == 1
+        assert "Возраст кандидата: 3601 с" in sender.messages[0][0]
+        assert "задерж" in sender.messages[0][0].lower()
+        assert "В очереди: 0" in restarted.status()
+        assert restarted.run_cycle() == 0
+
+
+def test_queue_expiry_is_explicit_not_a_sale(tmp_path):
+    clock = Clock(NOW)
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking", model="Snow")
+    sender = FakeSender()
+    svc = service(source_for(pair()), db, sender, limit=1, clock=clock)
+    svc.run_cycle()
+    db.mark_sent(marketplace="OTHER", external_id="budget", price_nano=1,
+                 sent_at_epoch=int(NOW.timestamp()))
+    replace_source(svc, source_for(pair("queued", 6_000_000_000)))
+    assert svc.run_cycle() == 0
+    clock.advance(86401)
+    assert svc.run_cycle() == 0
+    assert sender.messages == []
+    assert "истекло/отменено: 1" in svc.status()
+    assert "не доказывает продажу" in svc.status()
+
+
+def test_notification_reserves_utf16_space_for_age_and_disclaimer(tmp_path):
+    db = storage(tmp_path)
+    model = "😀" * 2500
+    db.add_filter("Xmas Stocking", model=model)
+    sender = FakeSender()
+    svc = service(source_for(pair(model=model)), db, sender)
+    svc.run_cycle()
+    replace_source(svc, source_for(pair("new", 6_000_000_000, model=model)))
+    assert svc.run_cycle() == 1
+    text = sender.messages[0][0]
+    assert len(text.encode("utf-16-le")) // 2 <= 4096
+    assert "Возраст кандидата:" in text
+    assert "Маржа неизвестна" in text
+
+
+def test_automatic_delivery_is_spaced_for_one_telegram_chat(tmp_path):
+    times = []
+    elapsed = [0.0]
+    waits = []
+
+    def wait(seconds):
+        waits.append(seconds)
+        elapsed[0] += seconds
+        return False
+
+    class TimedSender(FakeSender):
+        def send(self, text, buttons=()):
+            times.append(elapsed[0])
+            return super().send(text, buttons)
+
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking")
+    source = source_for([])
+    svc = NotificationService(source, db, TimedSender(), now_provider=lambda: NOW,
+                              delivery_clock=lambda: elapsed[0], delivery_wait=wait)
+    svc.run_cycle()
+    a, a_next = pair("a", model="Snow")
+    b, b_next = pair("b", model="Ice", number=2)
+    replace_source(svc, source_for([a, a_next, b, b_next]))
+    assert svc.run_cycle() == 2
+    assert times == [0.0, 1.0]
+    assert waits == [1.0]
+
+
+def test_outbox_revalidates_after_another_candidate_is_delivered_manually(tmp_path):
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking")
+    sender = FakeSender()
+    svc = service(source_for([]), db, sender)
+    svc.run_cycle()
+    a, a_next = pair("a", model="Snow")
+    b, b_next = pair("b", model="Ice", number=2)
+    source = source_for([a, a_next, b, b_next])
+    original_get = source.get_lot
+    manually_delivered = []
+
+    def get_with_manual_delivery(market, external):
+        if external == "a":
+            result = svc._filters.check_filters_for_delivery("")
+            try:
+                deals = result.included_deals(str(result))
+                manually_delivered.extend(deal.subject.external_id for deal in deals)
+                svc._filters.commit_deals(deals)
+            finally:
+                result.release_claims()
+        return original_get(market, external)
+
+    source.get_lot = get_with_manual_delivery
+    replace_source(svc, source)
+    assert svc.run_cycle() == 1
+    assert manually_delivered == ["b"]
+    assert len(sender.messages) == 1
+    assert db.count_sent_since(0) == 1
+
+
+def test_old_manual_acknowledgement_does_not_consume_new_same_price_event(tmp_path):
+    ton = 1_000_000_000
+    db, svc, sender = initialized_service(tmp_path, pair(cheap_price=10 * ton))
+    replace_source(svc, source_for(pair(cheap_price=8 * ton)))
+    result = svc._filters.check_filters_for_delivery("")
+    deals = result.included_deals(str(result))
+    assert len(deals) == 1
+    try:
+        replace_source(svc, source_for(pair(cheap_price=10 * ton)))
+        assert svc.run_cycle() == 0
+        replace_source(svc, source_for(pair(cheap_price=8 * ton)))
+        assert svc.run_cycle() == 0  # old manual delivery still owns this price
+        svc._filters.commit_deals(deals)
+    finally:
+        result.release_claims()
+    assert svc.run_cycle() == 1
+    assert len(sender.messages) == 1
+
+
+def test_queued_event_keeps_overlapping_filter_after_original_is_deleted(tmp_path):
+    from decimal import Decimal
+
+    clock = Clock(NOW)
+    db = storage(tmp_path)
+    first = db.add_filter("Xmas Stocking", min_diff_percent=Decimal("10"))
+    db.add_filter("Xmas Stocking", min_diff_percent=Decimal("15"))
+    sender = FakeSender()
+    svc = service(source_for([]), db, sender, limit=1, clock=clock)
+    svc.run_cycle()
+    db.mark_sent(marketplace="OTHER", external_id="budget", price_nano=1,
+                 sent_at_epoch=int(NOW.timestamp()))
+    candidate, comparator = pair("overlap", 6_000_000_000)
+    replace_source(svc, source_for([candidate, comparator]))
+    assert svc.run_cycle() == 0
+    assert db.notification_queue_status() == (1, 0)
+    db.delete_filter(first.id)
+    db.close()
+    clock.advance(3601)
+    with storage(tmp_path) as reopened:
+        source = source_for([])
+        source.lots[(candidate.marketplace, candidate.external_id)] = candidate
+        restarted = service(source, reopened, sender, limit=1, clock=clock)
+        assert restarted.run_cycle() == 1
+        assert len(sender.messages) == 1
+        assert reopened.notification_queue_status() == (0, 0)
+
+
+def test_get_price_drop_reconciles_durable_candidate_absent_from_search(tmp_path):
+    from dataclasses import replace
+
+    clock = Clock(NOW)
+    db, svc, sender = initialized_service(tmp_path, pair(cheap_price=10_000_000_000))
+    svc._now = clock
+    candidate, comparator = pair(cheap_price=8_000_000_000)
+    fresh = replace(candidate, price_nano=7_000_000_000)
+    source = source_for([candidate, comparator])
+    source.lots[(fresh.marketplace, fresh.external_id)] = fresh
+    replace_source(svc, source)
+    assert svc.run_cycle() == 0  # reconcile first; never send the obsolete price
+    pending = db.list_pending_notifications()
+    assert len(pending) == 1
+    assert pending[0]["price_nano"] == 7_000_000_000
+    clock.advance(11)
+    missing_page = source_for([])
+    missing_page.lots[(fresh.marketplace, fresh.external_id)] = fresh
+    replace_source(svc, missing_page)
+    assert svc.run_cycle() == 1
+    assert "GET-цена: 7 TON" in sender.messages[0][0]
+    assert "Исходный снимок" in sender.messages[0][0]
+    assert "Возраст кандидата: 11 с" in sender.messages[0][0]
+    assert svc.run_cycle() == 0
+
+
+def test_get_price_rise_updates_baseline_for_later_drop(tmp_path):
+    from dataclasses import replace
+
+    db, svc, sender = initialized_service(tmp_path, pair(cheap_price=10_000_000_000))
+    candidate, comparator = pair(cheap_price=8_000_000_000)
+    source = source_for([candidate, comparator])
+    source.lots[(candidate.marketplace, candidate.external_id)] = replace(
+        candidate, price_nano=9_000_000_000,
+    )
+    replace_source(svc, source)
+    assert svc.run_cycle() == 0
+    assert db.observation_generation(candidate.marketplace, candidate.external_id, 9_000_000_000) is not None
+    assert not db.is_new_lot(candidate.marketplace, candidate.external_id, 9_000_000_000)
+    replace_source(svc, source_for([candidate, comparator]))
+    assert svc.run_cycle() == 1
+    assert len(sender.messages) == 1
+
+
+@pytest.mark.parametrize("initial_age,get_delay,wait_delay,expected,reported_age", [
+    (86390, 30, 0, 0, None),
+    (86390, 0, 30, 0, None),
+    (5, 30, 7, 1, 42),
+])
+def test_candidate_age_and_expiry_are_rechecked_after_get_and_send_wait(
+    tmp_path, initial_age, get_delay, wait_delay, expected, reported_age,
+):
+    clock = Clock(NOW)
+    db = storage(tmp_path)
+    db.add_filter("Xmas Stocking")
+    sender = FakeSender()
+    svc = service(source_for([]), db, sender, limit=1, clock=clock)
+    svc.run_cycle()
+    db.mark_sent(marketplace="OTHER", external_id="budget", price_nano=1,
+                 sent_at_epoch=int(NOW.timestamp()))
+    candidate, comparator = pair()
+    replace_source(svc, source_for([candidate, comparator]))
+    assert svc.run_cycle() == 0
+    clock.advance(initial_age)
+    # Make budget available independently of the candidate's age.
+    svc._settings = NotificationSettings(60, 2)
+    source = source_for([])
+
+    def slow_get(market, external):
+        clock.advance(get_delay)
+        return candidate
+
+    def slow_wait(seconds):
+        clock.advance(wait_delay)
+        return False
+
+    source.get_lot = slow_get
+    replace_source(svc, source)
+    svc._last_delivery_attempt = 0.0
+    svc._delivery_clock = lambda: 0.0
+    svc._delivery_wait = slow_wait
+    assert svc.run_cycle() == expected
+    assert len(sender.messages) == expected
+    if expected:
+        assert f"Возраст кандидата: {reported_age} с" in sender.messages[0][0]
+    else:
+        assert db.notification_queue_status() == (0, 1)
+
+
 def test_cycles_do_not_overlap(tmp_path):
     cheap, expensive = pair()
     db = storage(tmp_path)

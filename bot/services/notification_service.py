@@ -7,9 +7,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
-from dataclasses import dataclass, field
+import time
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional, Protocol
 
@@ -33,6 +35,7 @@ MSK = timezone(timedelta(hours=3))
 MAX_PAGES = FILTER_MAX_PAGES
 PER_PAGE = FILTER_SEARCH_PER_PAGE
 SOURCE_FAILURE_THRESHOLD = 3
+OUTBOX_MAX_AGE_SECONDS = 86400
 DISCLAIMER = (
     "Разница между ценами выставления, до вычета комиссий. "
     "История продаж не учтена, выгода не гарантирована"
@@ -94,6 +97,8 @@ class NotificationService:
         owner_id: int = 0,
         stop_event: Optional[threading.Event] = None,
         scanner: Optional[ScannerService] = None,
+        delivery_clock: Callable[[], float] = time.monotonic,
+        delivery_wait: Optional[Callable[[float], bool]] = None,
     ) -> None:
         self._owner_id = owner_id
         if settings.interval_seconds <= 0:
@@ -117,6 +122,9 @@ class NotificationService:
         self._failure_warning_sent = False
         self._state_lock = threading.Lock()
         self._stop_event = stop_event if stop_event is not None else threading.Event()
+        self._delivery_clock = delivery_clock
+        self._delivery_wait = delivery_wait or self._stop_event.wait
+        self._last_delivery_attempt: Optional[float] = None
         self._last_get_failures = 0
         self._last_delivery_failures = 0
         self._last_disappeared = 0
@@ -196,6 +204,8 @@ class NotificationService:
                 # же учётом отправок, что и обычные фильтры выше.
                 if not self._is_paused() and not self._is_stopped():
                     sent += self._check_scan_rules(issues)
+                if not self._is_paused() and not self._is_stopped():
+                    sent += self._drain_outbox(issues)
 
                 # Пауза/остановка прервали цикл: не называем его успешным и
                 # не стираем предыдущий статус. Частичные ошибки всё же видны.
@@ -253,108 +263,30 @@ class NotificationService:
             max_pages=MAX_PAGES,
             per_page=PER_PAGE,
         )
-        if not self._storage.is_filter_initialized(saved.id):
+        baseline = not self._storage.is_filter_initialized(saved.id)
+        for lot in matched:
+            self._storage.observe_lot(
+                lot.marketplace, lot.external_id, lot.price_nano,
+                observed_at_epoch=int(self._now().timestamp()), baseline=baseline,
+            )
+        if baseline:
             self._storage.initialize_filter(
                 saved.id,
                 [(lot.marketplace, lot.external_id, lot.price_nano) for lot in matched],
             )
             return 0
 
-        sent = 0
         for deal in self._find_unseen_deals(saved, matched):
             if self._is_paused() or self._is_stopped():
                 break
-            sender = self._sender
-            if sender is None:
-                logger.info("отправитель уведомлений не настроен; лоты не отправляются")
-                break
             subject = deal.subject
-            key = (subject.marketplace, subject.external_id, subject.price_nano)
-            if self._storage.is_sent(*key):
+            # Avoid repeating floor/bid queries while the same event waits.
+            if self._already_queued(subject, filter_id=saved.id):
                 continue
-            if self._storage.count_sent_since(int(self._now().timestamp()) - 3600) >= self._settings.max_per_hour:
-                logger.info("лимит уведомлений в час достигнут; лишние GET-запросы не выполняются")
-                break
-            # Владение берётся ДО GET: ручной /check не сможет показать тот же
-            # лот, пока автоцикл перепроверяет и отправляет его.
-            claim_owner = object()
-            if not self._storage.claim_deal(*key, owner=claim_owner):
-                continue
-            try:
-                if self._is_paused() or self._is_stopped():
-                    break
-                try:
-                    fresh = self._source.get_lot(subject.marketplace, subject.external_id)
-                except SourceHTTPError as exc:
-                    if exc.status == 404:
-                        # Нормальный случай: лот исчез. Это не сетевой сбой и
-                        # не повод писать в /status «ошибок нет» без контекста.
-                        issues.disappeared += 1
-                        logger.info("лот %s исчез (404); уведомление не отправлено", subject.external_id)
-                    else:
-                        issues.get_failures += 1
-                        issues.source_failures += 1
-                        issues.errors.append(f"GET {subject.external_id}: {exc}")
-                        logger.info("GET-перепроверка %s не удалась: %s", subject.external_id, exc)
-                    continue
-                except SourceError as exc:
-                    issues.get_failures += 1
-                    issues.source_failures += 1
-                    issues.errors.append(f"GET {subject.external_id}: {exc}")
-                    logger.info("GET-перепроверка %s не удалась: %s", subject.external_id, exc)
-                    continue
-                except Exception as exc:
-                    issues.get_failures += 1
-                    issues.source_failures += 1
-                    issues.errors.append(f"GET {subject.external_id}: {exc}")
-                    logger.exception("неожиданная ошибка GET-перепроверки %s", subject.external_id)
-                    continue
-
-                # Пауза могла наступить во время сетевого GET.
-                if self._is_paused() or self._is_stopped():
-                    break
-                if fresh.price_nano != subject.price_nano:
-                    logger.info(
-                        "лот %s не отправлен: цена изменилась %s -> %s",
-                        subject.external_id,
-                        subject.price_nano,
-                        fresh.price_nano,
-                    )
-                    continue
-                reply = self._format(deal, self._now())
-                reply = Reply(
-                    text=f"{reply.text}\n\n{sample}",
-                    buttons=reply.buttons,
-                )
-                # Непосредственно перед send(): форматирование тоже делает
-                # дополнительные запросы к источнику.
-                if self._is_paused() or self._is_stopped():
-                    break
-                try:
-                    delivered = sender.send(reply.text, reply.buttons)
-                except Exception as exc:
-                    issues.delivery_failures += 1
-                    issues.errors.append(f"доставка {subject.external_id}: {exc}")
-                    logger.exception("ошибка отправки уведомления %s", subject.external_id)
-                    continue
-                if not delivered:
-                    issues.delivery_failures += 1
-                    issues.errors.append(f"доставка {subject.external_id}: sender.send returned False")
-                    logger.warning("Telegram не принял уведомление; лот не отмечен отправленным")
-                    continue
-                # Только после успешной отправки: sent_notifications и минимум
-                # замеченной цены в seen_lots обновляются одной транзакцией.
-                self._storage.mark_sent(
-                    marketplace=subject.marketplace,
-                    external_id=subject.external_id,
-                    price_nano=subject.price_nano,
-                    sent_at_epoch=int(self._now().timestamp()),
-                    filter_id=saved.id,
-                )
-                sent += 1
-            finally:
-                self._storage.release_deal(*key, owner=claim_owner)
-        return sent
+            reply = self._format(deal, self._now())
+            self._enqueue(subject, Reply(text=f"{reply.text}\n\n{sample}", buttons=reply.buttons),
+                          issues, filter_id=saved.id)
+        return 0
 
     def _find_unseen_deals(self, saved: SavedFilter, matched: list):
         """Тот же отбор, что у ручного /check, включая защиту от чужих лотов."""
@@ -393,7 +325,13 @@ class NotificationService:
 
             if self._is_paused() or self._is_stopped():
                 break
-            if not self._storage.is_scan_rule_initialized(rule.id):
+            baseline = not self._storage.is_scan_rule_initialized(rule.id)
+            for lot in result.observed_lots:
+                self._storage.observe_lot(
+                    lot.marketplace, lot.external_id, lot.price_nano,
+                    observed_at_epoch=int(self._now().timestamp()), baseline=baseline,
+                )
+            if baseline:
                 self._storage.initialize_scan_rule(
                     rule.id,
                     [
@@ -402,81 +340,152 @@ class NotificationService:
                     ],
                 )
                 continue
-            if self._sender is None:
-                logger.info("отправитель уведомлений не настроен; находки PORTALS не отправляются")
-                break
-
             for hit in result.hits:
                 if self._is_paused() or self._is_stopped():
                     break
                 lot = hit.lot
                 key = (lot.marketplace, lot.external_id, lot.price_nano)
-                if self._storage.is_sent(*key):
-                    continue
                 if not self._storage.is_new_lot(*key):
                     continue
-                if (
-                    self._storage.count_sent_since(int(self._now().timestamp()) - 3600)
-                    >= self._settings.max_per_hour
-                ):
-                    logger.info("лимит уведомлений в час достигнут; находки PORTALS ждут следующего цикла")
+                self._enqueue(lot, format_scan_hit(hit), issues, scan_rule_id=rule.id)
+        return sent
+
+    def _already_queued(self, lot, **origin) -> bool:
+        queued = any(
+            row["marketplace"] == lot.marketplace and row["external_id"] == lot.external_id
+            and row["price_nano"] == lot.price_nano
+            and row["generation"] == row["current_generation"]
+            for row in self._storage.list_pending_notifications()
+        )
+        if queued:
+            # Register every qualifying rule without repeating formatting/GETs.
+            self._storage.enqueue_notification(
+                lot.marketplace, lot.external_id, lot.price_nano, payload="", **origin,
+            )
+        return queued
+
+    def _has_active_origin(self, row) -> bool:
+        for kind, origin_id in self._storage.notification_origins(row):
+            if kind == "filter" and self._storage.get_filter(origin_id) is not None:
+                return True
+            if kind == "scan":
+                rule = self._storage.get_scan_rule(origin_id)
+                if rule is not None and rule.enabled:
+                    return True
+        return False
+
+    def _enqueue(self, lot, reply: Reply, issues: _CycleIssues, **origin) -> None:
+        # Bounded UTF-16 snapshot leaves room for age + mandatory disclaimer.
+        text = reply.text.encode("utf-16-le")[:7000].decode("utf-16-le", errors="ignore")
+        payload = json.dumps({
+            "text": text,
+            "buttons": [{"text": button.text, "url": button.url} for button in reply.buttons],
+            "lot_identity": self._lot_identity(lot),
+        }, ensure_ascii=False)
+        if not self._storage.enqueue_notification(
+            lot.marketplace, lot.external_id, lot.price_nano, payload=payload, **origin,
+        ):
+            issues.errors.append("Очередь заполнена (1000); кандидат не подтверждён доставленным")
+
+    @staticmethod
+    def _lot_identity(lot) -> dict:
+        data = asdict(lot)
+        return {name: data[name] for name in ("collection", "model", "backdrop", "symbol", "number")}
+
+    def _drain_outbox(self, issues: _CycleIssues) -> int:
+        sent = 0
+        for row in self._storage.list_pending_notifications():
+            if self._is_paused() or self._is_stopped():
+                break
+            key = row["marketplace"], row["external_id"], row["price_nano"]
+            age = max(0, int(self._now().timestamp()) - row["detected_at"])
+            active = self._has_active_origin(row)
+            if (not active or age > OUTBOX_MAX_AGE_SECONDS or not row["pending"]
+                    or row["generation"] != row["current_generation"]):
+                self._storage.discard_notification(row["id"], acknowledge=True)
+                continue
+            if self._sender is None:
+                continue
+            if self._storage.count_sent_since(int(self._now().timestamp()) - 3600) >= self._settings.max_per_hour:
+                continue  # still expire obsolete items, but no further GETs
+            owner = object()
+            if not self._storage.claim_notification(row["id"], row["generation"], owner=owner):
+                continue
+            try:
+                if self._is_paused() or self._is_stopped():
                     break
-                claim_owner = object()
-                if not self._storage.claim_deal(*key, owner=claim_owner):
-                    continue
                 try:
-                    if self._is_paused() or self._is_stopped():
-                        break
-                    try:
-                        fresh = self._source.get_lot(lot.marketplace, lot.external_id)
-                    except SourceHTTPError as exc:
-                        if exc.status == 404:
-                            issues.disappeared += 1
-                            logger.info("находка %s исчезла (404); уведомление не отправлено", lot.external_id)
-                        else:
-                            issues.get_failures += 1
-                            issues.source_failures += 1
-                            issues.errors.append(f"GET {lot.external_id}: {exc}")
-                        continue
-                    except SourceError as exc:
+                    fresh = self._source.get_lot(key[0], key[1])
+                except SourceHTTPError as exc:
+                    if exc.status == 404:
+                        issues.disappeared += 1  # keep until TTL; not proof of sale
+                    else:
                         issues.get_failures += 1
                         issues.source_failures += 1
-                        issues.errors.append(f"GET {lot.external_id}: {exc}")
-                        continue
-                    except Exception as exc:  # noqa: BLE001
-                        issues.get_failures += 1
-                        issues.source_failures += 1
-                        issues.errors.append(f"GET {lot.external_id}: {exc}")
-                        logger.exception("неожиданная ошибка GET-перепроверки находки %s", lot.external_id)
-                        continue
-                    if self._is_paused() or self._is_stopped():
+                        issues.errors.append(f"GET {key[1]}: {exc}")
+                    continue
+                except Exception as exc:
+                    issues.get_failures += 1
+                    issues.source_failures += 1
+                    issues.errors.append(f"GET {key[1]}: {exc}")
+                    continue
+                if self._is_paused() or self._is_stopped():
+                    break
+                if (fresh.marketplace, fresh.external_id) != key[:2]:
+                    continue
+                payload = json.loads(row["payload"])
+                same_attributes = payload.get("lot_identity") == self._lot_identity(fresh)
+                if fresh.price_nano != key[2]:
+                    payload["get_price_nano"] = fresh.price_nano
+                if not self._storage.refresh_notification(
+                    row["id"], row["generation"], price_nano=fresh.price_nano,
+                    observed_at_epoch=int(self._now().timestamp()),
+                    payload=json.dumps(payload, ensure_ascii=False), retain_on_drop=same_attributes,
+                ):
+                    continue
+                buttons = tuple(Button(**button) for button in payload["buttons"])
+                if self._is_paused() or self._is_stopped():
+                    break
+                if self._last_delivery_attempt is not None:
+                    remaining = 1.0 - (self._delivery_clock() - self._last_delivery_attempt)
+                    if remaining > 0 and self._delivery_wait(remaining):
                         break
-                    if fresh.price_nano != lot.price_nano or fresh.marketplace != lot.marketplace:
-                        logger.info("находка %s не отправлена: лот изменился при перепроверке", lot.external_id)
-                        continue
-                    reply = format_scan_hit(hit)
-                    if self._is_paused() or self._is_stopped():
-                        break
-                    try:
-                        delivered = self._sender.send(reply.text, reply.buttons)
-                    except Exception as exc:  # noqa: BLE001
-                        issues.delivery_failures += 1
-                        issues.errors.append(f"доставка {lot.external_id}: {exc}")
-                        logger.exception("ошибка отправки находки PORTALS %s", lot.external_id)
-                        continue
-                    if not delivered:
-                        issues.delivery_failures += 1
-                        issues.errors.append(f"доставка {lot.external_id}: sender.send returned False")
-                        continue
-                    self._storage.mark_sent(
-                        marketplace=lot.marketplace,
-                        external_id=lot.external_id,
-                        price_nano=lot.price_nano,
-                        sent_at_epoch=int(self._now().timestamp()),
-                    )
-                    sent += 1
-                finally:
-                    self._storage.release_deal(*key, owner=claim_owner)
+                if self._is_paused() or self._is_stopped():
+                    break
+                if not self._storage.claim_notification(row["id"], row["generation"], owner=owner):
+                    continue
+                age = max(0, int(self._now().timestamp()) - row["detected_at"])
+                if age > OUTBOX_MAX_AGE_SECONDS or not self._has_active_origin(row):
+                    self._storage.discard_notification(row["id"], acknowledge=True)
+                    continue
+                delay = "уведомление задержано; " if age else ""
+                suffix = (
+                    f"\n\nВозраст кандидата: {age} с; {delay}"
+                    "сравнения — снимок на момент обнаружения. Свежесть кэша источника неизвестна."
+                    "\n⚠️ Маржа неизвестна: цены объявлений до комиссий, без истории продаж."
+                )
+                self._last_delivery_attempt = self._delivery_clock()
+                try:
+                    prefix = ""
+                    if "get_price_nano" in payload:
+                        prefix = f"GET-цена: {format_ton(fresh.price_nano)} TON\nИсходный снимок (до изменения цены):\n"
+                    delivered = self._sender.send(prefix + payload["text"] + suffix, buttons)
+                except Exception as exc:
+                    issues.delivery_failures += 1
+                    issues.errors.append(f"доставка {key[1]}: {exc}")
+                    continue
+                if not delivered:
+                    issues.delivery_failures += 1
+                    issues.errors.append(f"доставка {key[1]}: sender.send returned False")
+                    continue
+                self._storage.mark_sent(
+                    marketplace=key[0], external_id=key[1], price_nano=key[2],
+                    sent_at_epoch=int(self._now().timestamp()), filter_id=row["filter_id"],
+                    generation=row["generation"],
+                )
+                sent += 1
+            finally:
+                self._storage.release_deal(*key, owner=owner)
         return sent
 
     def _format(self, deal, now: datetime) -> Reply:
@@ -616,6 +625,7 @@ class NotificationService:
     def status(self) -> str:
         snap = self.status_snapshot()
         last = snap.last_success_msk or "ещё не было"
+        pending, discarded = self._storage.notification_queue_status()
         return (
             "Состояние уведомлений:\n"
             f"Пауза: {'да' if snap.paused else 'нет'}\n"
@@ -624,7 +634,9 @@ class NotificationService:
             f"GET-перепроверки в последнем цикле: сбоев {snap.get_failures}, "
             f"исчезнувших лотов (404) — {snap.disappeared}\n"
             f"Ошибок доставки: {snap.delivery_failures}\n"
-            f"Отправлено за последний час: {snap.sent_last_hour} из {snap.max_per_hour}"
+            f"Отправлено за последний час: {snap.sent_last_hour} из {snap.max_per_hour}\n"
+            f"В очереди: {pending}; истекло/отменено: {discarded}. "
+            "Исчезновение лота не доказывает продажу."
         )
 
     def test_reply(self) -> Reply:

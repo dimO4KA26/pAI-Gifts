@@ -97,6 +97,7 @@ class FilterDeal:
     subject: Lot
     next_lot: Lot
     difference_percent: Decimal
+    generation: Optional[int] = None
 
     @property
     def difference_text(self) -> str:
@@ -424,6 +425,11 @@ class FilterService:
         """Найти сделки и честно описать ограниченную постраничную выборку."""
         loaded = self._load_lot_sample(saved_filter)
         matched = self._matched_lots(saved_filter, loaded.items)
+        for lot in matched:
+            self._storage.observe_lot(
+                lot.marketplace, lot.external_id, lot.price_nano,
+                observed_at_epoch=int(self._now_provider().timestamp()),
+            )
         deals = self._deals_from_matched(saved_filter, matched)
         note = sample_note(
             viewed=len(loaded.items),
@@ -493,6 +499,9 @@ class FilterService:
                     subject=subject,
                     next_lot=next_lot,
                     difference_percent=difference,
+                    generation=self._storage.observation_generation(
+                        subject.marketplace, subject.external_id, subject.price_nano,
+                    ),
                 )
             )
         return deals
@@ -510,6 +519,7 @@ class FilterService:
                 marketplace=deal.subject.marketplace,
                 external_id=deal.subject.external_id,
                 price_nano=deal.subject.price_nano,
+                generation=deal.generation,
             )
 
     def _load_lot_sample(self, saved_filter: SavedFilter):
