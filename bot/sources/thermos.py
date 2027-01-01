@@ -98,7 +98,11 @@ class ThermosSource(GiftSource):
         self._backoff_base_seconds = backoff_base_seconds
         self._clock = clock if clock is not None else time.monotonic
         self._wall_clock = wall_clock if wall_clock is not None else time.time
-        self._request_lock = threading.Lock()
+        # Own a complete retry sequence, not just a future start reservation.
+        # Otherwise a concurrent caller can pass the rate gate before a slow
+        # in-flight response announces its Retry-After.
+        self._request_lock = threading.RLock()
+        self._retry_not_before: Optional[float] = None
         self._cache_lock = threading.Lock()
         # Отдельный lock не даёт close() закрыть client во время активного
         # HTTP-вызова. Длинные паузы по умолчанию ждут через Event.wait().
@@ -204,6 +208,8 @@ class ThermosSource(GiftSource):
             remaining = 0.0
             if self._last_request_at is not None:
                 remaining = regular_wait - (now - self._last_request_at)
+            if self._retry_not_before is not None:
+                remaining = max(remaining, self._retry_not_before - now)
 
             if retry_after is not None:
                 # Важно: время медленного ответа не вычитается из Retry-After. Отсчёт
@@ -249,6 +255,14 @@ class ThermosSource(GiftSource):
         return min(seconds, RETRY_AFTER_MAX_SECONDS)
 
     def _request(
+        self, method: str, path: str, json_body: Optional[dict[str, Any]] = None
+    ) -> httpx.Response:
+        # Manual commands and automatic rules share the same rate/cooldown.
+        # interrupt() never needs this lock, so shutdown can still wake waits.
+        with self._request_lock:
+            return self._request_serialized(method, path, json_body)
+
+    def _request_serialized(
         self, method: str, path: str, json_body: Optional[dict[str, Any]] = None
     ) -> httpx.Response:
         """Один HTTP-запрос с паузой, таймаутом и ограниченными повторами.
@@ -299,10 +313,15 @@ class ThermosSource(GiftSource):
             if 200 <= status < 300:
                 return response
             if status == 429 or 500 <= status < 600:
+                retry_after = self._parse_retry_after(response, now=self._wall_clock())
+                retry_after_received_at = response_received_at
+                if retry_after is not None:
+                    # Keep server cooldown even when this call has no retries
+                    # left: the next endpoint must not bypass the deadline.
+                    deadline = response_received_at + retry_after
+                    self._retry_not_before = max(self._retry_not_before or deadline, deadline)
                 if attempt < self._max_retries:
                     attempt += 1
-                    retry_after = self._parse_retry_after(response, now=self._wall_clock())
-                    retry_after_received_at = response_received_at
                     continue
                 raise SourceHTTPError(
                     status, url=url, body=response.text[:500]
