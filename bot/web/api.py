@@ -844,8 +844,9 @@ async def post_scan(request: web.Request) -> web.Response:
     all_hits: list[Any] = []
     for _options, result in results:
         all_hits.extend(result.hits)
-    # Общий порядок выдачи: сначала самые сильные находки, затем дешевле.
-    all_hits.sort(key=lambda hit: (-hit.score, hit.lot.price_nano, hit.lot.external_id))
+    # Keep the scanner's feature/comparison priority across collections too.
+    from bot.services.candidate_ranking import candidate_sort_key
+    all_hits.sort(key=candidate_sort_key)
 
     first_result = results[0][1]
     return json_response(

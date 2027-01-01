@@ -23,10 +23,12 @@ from bot.services.filter_service import (
     FilterService,
 )
 from bot.services.links import Button, Reply
+from bot.services.candidate_ranking import ListingComparison
 from bot.services.lot_selection import sample_note
 from bot.services.scanner_service import ScannerService, format_scan_hit, options_from_rule
 from bot.services.sales_service import SalesCollector
 from bot.services.ton_units import format_ton
+from bot.services.formatting import clip_utf16, utf16_length
 from bot.sources.exceptions import SourceError, SourceHTTPError
 from bot.storage.database import FilterStorage, SavedFilter
 
@@ -384,7 +386,8 @@ class NotificationService:
                 key = (lot.marketplace, lot.external_id, lot.price_nano)
                 if not self._storage.is_new_lot(*key):
                     continue
-                self._enqueue(lot, format_scan_hit(hit), issues, scan_rule_id=rule.id)
+                self._enqueue(lot, format_scan_hit(hit), issues, scan_rule_id=rule.id,
+                              comparison=hit.comparison)
         return sent
 
     def _already_queued(self, lot, **origin) -> bool:
@@ -411,14 +414,22 @@ class NotificationService:
                     return True
         return False
 
-    def _enqueue(self, lot, reply: Reply, issues: _CycleIssues, **origin) -> None:
+    def _enqueue(self, lot, reply: Reply, issues: _CycleIssues, *,
+                 comparison: Optional[ListingComparison] = None, **origin) -> None:
         # Bounded UTF-16 snapshot leaves room for age + mandatory disclaimer.
-        text = reply.text.encode("utf-16-le")[:7000].decode("utf-16-le", errors="ignore")
-        payload = json.dumps({
+        text = clip_utf16(reply.text, 3500)
+        snapshot = {
             "text": text,
             "buttons": [{"text": button.text, "url": button.url} for button in reply.buttons],
             "lot_identity": self._lot_identity(lot),
-        }, ensure_ascii=False)
+        }
+        if comparison is not None:
+            reference = comparison.alternative
+            snapshot["comparison_reference"] = {
+                "marketplace": reference.marketplace, "external_id": reference.external_id,
+                "number": reference.number, "price_nano": reference.price_nano,
+            }
+        payload = json.dumps(snapshot, ensure_ascii=False)
         if not self._storage.enqueue_notification(
             lot.marketplace, lot.external_id, lot.price_nano, payload=payload, **origin,
         ):
@@ -504,14 +515,15 @@ class NotificationService:
                     f"\nGET-проверка (UTC): {checked_text}"
                     f"\nВозраст кандидата: {age} с; {delay}"
                     "сравнения — снимок на момент обнаружения. Свежесть кэша источника неизвестна."
-                    "\n⚠️ Маржа неизвестна: цены объявлений до комиссий, без истории продаж."
+                    "\n⚠️ Маржа неизвестна: расходы не подтверждены; история, если показана, только справочно."
                 )
                 self._last_delivery_attempt = self._delivery_clock()
                 try:
                     prefix = ""
                     if "get_price_nano" in payload:
                         prefix = f"GET-цена: {format_ton(fresh.price_nano)} TON\nИсходный снимок (до изменения цены):\n"
-                    delivered = self._sender.send(prefix + payload["text"] + suffix, buttons)
+                    budget = max(0, 4096 - utf16_length(prefix + suffix))
+                    delivered = self._sender.send(prefix + clip_utf16(payload["text"], budget) + suffix, buttons)
                 except Exception as exc:
                     issues.delivery_failures += 1
                     issues.errors.append(f"доставка {key[1]}: {exc}")

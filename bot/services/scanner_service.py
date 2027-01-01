@@ -26,17 +26,20 @@ from decimal import Decimal, InvalidOperation
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
-from bot.services.common import INTERNAL_ERROR_TEXT, source_error_text
+from bot.services.common import INTERNAL_ERROR_TEXT, source_error_text, NowProvider, utc_now
+from bot.services.candidate_history import LocalHistory, read_local_history
+from bot.services.candidate_ranking import ListingComparison, compare_listing, candidate_sort_key
+from bot.services.candidate_formatting import candidate_block, label
 from bot.services.errors import NameNotFoundError, SearchCommandError
 from bot.services.formatting import format_ton
 from bot.services.gem_scoring import (
     GemScore,
     dominant_color_from_bytes,
-    format_discount_percent,
     rgb_to_tuple,
     score_lot,
 )
-from bot.services.links import Reply, buttons_for_lots, lot_button
+from bot.services.links import Reply, lot_button
+from bot.services.formatting import utf16_length
 from bot.services.lot_selection import (
     attr_name,
     dedupe_lots,
@@ -50,6 +53,7 @@ from bot.services.ton_units import ton_to_nanotons
 from bot.sources.base import GiftSource, Ordering, SearchFilters
 from bot.sources.exceptions import SourceError
 from bot.sources.models import Attribute, Lot
+from bot.sources.ton_address import normalize_ton_address
 from bot.storage.database import FilterStorage, SavedScanRule, normalize_scan_markets
 
 logger = logging.getLogger(__name__)
@@ -62,9 +66,14 @@ DEFAULT_MARKETS: tuple[str, ...] = ("PORTALS",)
 
 _SCAN_DISCLAIMER_TEMPLATE = (
     "Потенциально интересный лот на {market}; цены выставления до комиссий, "
-    "история продаж не учтена, продажа дороже не гарантирована"
+    "локальная история только справочно; маржа неизвестна, продажа дороже не гарантирована"
 )
 SCAN_DISCLAIMER = _SCAN_DISCLAIMER_TEMPLATE.format(market="PORTALS")
+
+_SCAN_MESSAGE_LIMITATIONS = (
+    "Ограничения: bid-orders для PORTALS недоступны; свежие улучшения не покрыты. "
+    "Цвет иконки приблизителен; история только точного NFT, не всех маркетов."
+)
 
 SCAN_LIMITATIONS: tuple[str, ...] = (
     "Заявки на покупку (bid-orders) в Thermos недоступны для PORTALS — "
@@ -226,6 +235,13 @@ class ScanHit:
     assessment: GemScore
     model_image_url: Optional[str] = None
     monochrome_combo: object = None
+    comparison: Optional[ListingComparison] = None
+    history: Optional[LocalHistory] = None
+    observed_at: int = 0
+    scope_viewed: int = 0
+    scope_unique: int = 0
+    scope_capped: bool = False
+    requested_priority: int = 0
 
     @property
     def reasons(self) -> tuple[str, ...]:
@@ -243,7 +259,7 @@ class ScanHit:
 
 @dataclass(frozen=True)
 class ScanResult:
-    """Итог одного скана: находки уже отсортированы (score, затем цена)."""
+    """Итог скана: запрошенные признаки, score, разница цен, затем цена."""
 
     collection: str
     markets: tuple[str, ...]
@@ -423,9 +439,11 @@ class ScannerService:
         max_pages: int = SCAN_MAX_PAGES,
         per_page: int = SCAN_SEARCH_PER_PAGE,
         monochrome_catalog: object = None,
+        now_provider: NowProvider = utc_now,
     ) -> None:
         self._source = source
         self._storage = storage
+        self._now = now_provider
         # Хранилище с таблицей monochrome_combos (или None): каталог
         # @gifts_monochrome необязателен, без него работает цветовая проверка.
         self._monochrome_catalog = monochrome_catalog
@@ -503,6 +521,7 @@ class ScannerService:
 
     def run_scan(self, options: ScanOptions) -> ScanResult:
         """Один скан: резолв коллекции, страницы PORTALS, оценка и отбор."""
+        observed_at = int(self._now().timestamp())
         canonical, error_text = resolve_collection(
             self._source, options.collection, command_hint="/scan"
         )
@@ -550,6 +569,7 @@ class ScannerService:
 
         hits: list[ScanHit] = []
         color_cache: dict[str, Optional[tuple[int, int, int]]] = {}
+        history_cache: dict[Optional[str], LocalHistory] = {}
         for lot in unique_lots:
             model_name = attr_name(lot.model)
             backdrop_name = attr_name(lot.backdrop)
@@ -587,6 +607,14 @@ class ScannerService:
             )
             if not self._passes_filters(lot, assessment, options):
                 continue
+            address_key = normalize_ton_address(lot.address) if lot.address else None
+            history_key = address_key or lot.address
+            if history_key not in history_cache:
+                history_cache[history_key] = read_local_history(self._storage, lot.address, now=observed_at)
+            mono_priority = 0
+            if options.require_monochrome:
+                mono_priority = (3 if assessment.curated_monochrome else
+                                 2 if assessment.monochrome else 1)
             hits.append(
                 ScanHit(
                     lot=lot,
@@ -595,10 +623,16 @@ class ScannerService:
                         model_info.image_url if model_info is not None else None
                     ),
                     monochrome_combo=combo,
+                    comparison=compare_listing(lot, tuple(local_lots)),
+                    history=history_cache[history_key],
+                    observed_at=observed_at,
+                    scope_viewed=len(loaded.items), scope_unique=len(unique_lots),
+                    scope_capped=loaded.page_cap_hit,
+                    requested_priority=mono_priority,
                 )
             )
 
-        hits.sort(key=lambda hit: (-hit.score, hit.lot.price_nano, hit.lot.external_id))
+        hits.sort(key=candidate_sort_key)
         return ScanResult(
             collection=canonical,
             markets=markets,
@@ -741,15 +775,11 @@ class ScannerService:
         return format_scan_result(result)
 
 
-def _floor_text(floor_nano: Optional[int]) -> str:
-    return f"{format_ton(floor_nano)} TON" if floor_nano is not None else "неизвестен"
-
-
 def format_scan_result(result: ScanResult) -> Reply:
-    """Текст /scan: находки с причинами, floor, ограничения и дисклеймер."""
-    markets_text = ", ".join(result.markets)
+    """Fit whole candidate blocks, retaining caveats and matching buttons."""
+    markets_text = label(", ".join(result.markets), 160)
     lines: list[str] = [
-        f"🔎 Находки ({markets_text}): {result.collection} — найдено: {len(result.hits)}",
+        f"🔎 Находки ({markets_text}): {label(result.collection)} — найдено: {len(result.hits)}",
         sample_note(
             viewed=result.viewed,
             unique=result.unique,
@@ -760,68 +790,30 @@ def format_scan_result(result: ScanResult) -> Reply:
     ]
     if not result.hits:
         lines.append("Подходящих лотов с хотя бы одним правилом в проверенной выборке нет.")
-    for index, hit in enumerate(result.hits[:SCAN_REPLY_LIMIT], start=1):
-        lot = hit.lot
-        title = lot.collection + (f" #{lot.number}" if lot.number is not None else "")
-        lines.append("")
-        lines.append(
-            f"{index}. {title} — {format_ton(lot.price_nano)} TON ({lot.marketplace})"
-        )
-        lines.append(
-            f"   модель: {attr_name(lot.model) or 'неизвестна'} · "
-            f"фон: {attr_name(lot.backdrop) or 'не указан'}"
-        )
-        lines.append(
-            f"   floor модели: {_floor_text(hit.assessment.model_floor_nano)} · "
-            f"floor фона: {_floor_text(hit.assessment.backdrop_floor_nano)}"
-        )
-        if hit.reasons:
-            lines.append("   причины: " + "; ".join(hit.reasons))
-        if hit.assessment.curated_monochrome:
-            lines.append("   монохром: @gifts_monochrome (ручная подборка)")
-        elif hit.assessment.monochrome:
-            lines.append("   монохром: цвет иконки (приближённо)")
-    lines.append("")
-    lines.append("Ограничения: " + " ".join(SCAN_LIMITATIONS))
-    lines.append(f"⚠️ {SCAN_DISCLAIMER}")
-    text = "\n".join(lines)
-    buttons = tuple(buttons_for_lots([hit.lot for hit in result.hits]))
-    return Reply(text=text, buttons=buttons)
+    footer = f"\n\n{_SCAN_MESSAGE_LIMITATIONS}\n⚠️ {SCAN_DISCLAIMER}"
+    buttons = []
+    shown = 0
+    for hit in result.hits[:SCAN_REPLY_LIMIT]:
+        block = f"\n\n{shown+1}. {candidate_block(hit)}"
+        # Reserve room for the omitted-count note too. Never cut a history
+        # date/source or margin caveat halfway through a candidate.
+        if utf16_length("\n".join(lines) + block + footer) > 4000:
+            break
+        lines.append(block)
+        shown += 1
+        button = lot_button(hit.lot)
+        if button is not None:
+            buttons.append(button)
+    if shown < len(result.hits):
+        lines.append(f"\nПоказано {shown} из {len(result.hits)} находок (лимит текста).")
+    return Reply(text="\n".join(lines) + footer, buttons=tuple(buttons))
 
 
 def format_scan_hit(hit: ScanHit) -> Reply:
     """Одно уведомление о находке для фонового цикла (текст + кнопка t.me/nft)."""
     lot = hit.lot
-    title = lot.collection + (f" #{lot.number}" if lot.number is not None else "")
-    lines = [
-        f"🔎 Находка на {lot.marketplace}",
-        f"Подарок: {title}",
-        f"Модель: {attr_name(lot.model) or 'неизвестна'}",
-        f"Фон: {attr_name(lot.backdrop) or 'не указан'}",
-        f"Маркет: {lot.marketplace}",
-        f"Цена: {format_ton(lot.price_nano)} TON",
-        f"Floor модели: {_floor_text(hit.assessment.model_floor_nano)}",
-        f"Floor фона: {_floor_text(hit.assessment.backdrop_floor_nano)}",
-    ]
-    if hit.assessment.model_floor_discount_percent is not None:
-        lines.append(
-            "Скидка от floor модели: "
-            f"{format_discount_percent(hit.assessment.model_floor_discount_percent)}%"
-        )
-    if hit.assessment.backdrop_floor_discount_percent is not None:
-        lines.append(
-            "Скидка от floor фона: "
-            f"{format_discount_percent(hit.assessment.backdrop_floor_discount_percent)}%"
-        )
-    if hit.reasons:
-        lines.append("Почему находка:")
-        lines.extend(f"— {reason}" for reason in hit.reasons)
-    if hit.assessment.curated_monochrome:
-        lines.append("Монохром: @gifts_monochrome (ручная подборка)")
-    elif hit.assessment.monochrome:
-        lines.append("Монохром: цвет иконки (приближённо)")
-    lines.append("")
-    lines.append("Ограничения: " + " ".join(SCAN_LIMITATIONS))
-    lines.append("⚠️ " + _SCAN_DISCLAIMER_TEMPLATE.format(market=lot.marketplace))
+    market = label(lot.marketplace, 40)
+    text = (f"🔎 Находка на {market}\n{candidate_block(hit)}\n\n"
+            f"{_SCAN_MESSAGE_LIMITATIONS}\n⚠️ " + _SCAN_DISCLAIMER_TEMPLATE.format(market=market))
     button = lot_button(lot)
-    return Reply(text="\n".join(lines), buttons=(button,) if button else ())
+    return Reply(text=text, buttons=(button,) if button else ())
