@@ -60,6 +60,15 @@
   `/workspace/pAI-Gifts-pr2-RECOVERY.md` и описание PR
   `/workspace/pAI-Gifts-pr2-PR.md`. Скачайте файлы до закрытия среды.
   Следующий этап только после публикации и merge PR 2 владельцем.
+- Публикация разблокирована: владелец завершил вход GitHub CLI через браузер
+  под `dimO4KA26`; `gh auth setup-git` настроил HTTPS credential helper.
+  Повторный `git fetch origin` подтвердил прежнюю базу `fc7ca1a`.
+  Перед публикацией полный прогон — **823 passed in 25.73s**; compileall,
+  node --check, bash -n и range diff --check — exit 0.
+  `git push -u origin pr2-price-drop-notifications` выполнен успешно.
+  Создан **PR #17**: https://github.com/dimO4KA26/pAI-Gifts/pull/17.
+  Прежний отказ авторизации выше — история предыдущей попытки, не текущий
+  блокер. `main` не менялся и PR не сливался; PR 3 ждёт merge владельцем.
 - Не проверено: живые Telegram/Thermos, реальные Flood-wait, Oracle VM,
   длительная работа и нагрузка. Mini App и зависимости не менялись.
 
