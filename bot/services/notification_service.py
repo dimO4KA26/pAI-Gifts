@@ -72,6 +72,10 @@ class NotificationStatus:
     delivery_failures: int
     sent_last_hour: int
     max_per_hour: int
+    interval_seconds: float
+    last_cycle_seconds: Optional[float]
+    last_start_interval_seconds: Optional[float]
+    oldest_pending_age_seconds: Optional[int]
 
 
 @dataclass
@@ -99,6 +103,7 @@ class NotificationService:
         scanner: Optional[ScannerService] = None,
         delivery_clock: Callable[[], float] = time.monotonic,
         delivery_wait: Optional[Callable[[float], bool]] = None,
+        cycle_clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._owner_id = owner_id
         if settings.interval_seconds <= 0:
@@ -128,6 +133,10 @@ class NotificationService:
         self._last_get_failures = 0
         self._last_delivery_failures = 0
         self._last_disappeared = 0
+        self._cycle_clock = cycle_clock
+        self._last_cycle_started: Optional[float] = None
+        self._last_cycle_seconds: Optional[float] = None
+        self._last_start_interval_seconds: Optional[float] = None
         set_source_stop = getattr(self._source, "set_stop_event", None)
         if callable(set_source_stop):
             set_source_stop(self._stop_event)
@@ -178,9 +187,15 @@ class NotificationService:
         if not self._cycle_lock.acquire(blocking=False):
             logger.warning("цикл уведомлений уже выполняется; пропуск")
             return 0
+        cycle_started = None
         try:
             if self._is_paused() or self._is_stopped():
                 return 0
+            cycle_started = self._cycle_clock()
+            with self._state_lock:
+                if self._last_cycle_started is not None:
+                    self._last_start_interval_seconds = max(0.0, cycle_started - self._last_cycle_started)
+                self._last_cycle_started = cycle_started
             issues = _CycleIssues()
             try:
                 filters = self._storage.list_filters()
@@ -241,6 +256,9 @@ class NotificationService:
                 self._warn_on_long_failure()
                 return 0
         finally:
+            if cycle_started is not None:
+                with self._state_lock:
+                    self._last_cycle_seconds = max(0.0, self._cycle_clock() - cycle_started)
             self._cycle_lock.release()
 
     def _check_filter(
@@ -416,6 +434,7 @@ class NotificationService:
                     break
                 try:
                     fresh = self._source.get_lot(key[0], key[1])
+                    checked_at = self._now()
                 except SourceHTTPError as exc:
                     if exc.status == 404:
                         issues.disappeared += 1  # keep until TTL; not proof of sale
@@ -459,8 +478,12 @@ class NotificationService:
                     self._storage.discard_notification(row["id"], acknowledge=True)
                     continue
                 delay = "уведомление задержано; " if age else ""
+                observed_text = datetime.fromtimestamp(row["detected_at"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                checked_text = checked_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
                 suffix = (
-                    f"\n\nВозраст кандидата: {age} с; {delay}"
+                    f"\n\nНаблюдение ботом (UTC): {observed_text}"
+                    f"\nGET-проверка (UTC): {checked_text}"
+                    f"\nВозраст кандидата: {age} с; {delay}"
                     "сравнения — снимок на момент обнаружения. Свежесть кэша источника неизвестна."
                     "\n⚠️ Маржа неизвестна: цены объявлений до комиссий, без истории продаж."
                 )
@@ -594,6 +617,16 @@ class NotificationService:
             else None
         )
         sent = self._storage.count_sent_since(int(self._now().timestamp()) - 3600)
+        pending = [
+            row for row in self._storage.list_pending_notifications()
+            if row["pending"] and row["generation"] == row["current_generation"]
+            and self._has_active_origin(row)
+        ]
+        oldest = min((row["detected_at"] for row in pending), default=None)
+        oldest_age = max(0, int(self._now().timestamp()) - oldest) if oldest is not None else None
+        with self._state_lock:
+            duration = self._last_cycle_seconds
+            start_interval = self._last_start_interval_seconds
         return NotificationStatus(
             paused=self._is_paused(),
             last_success_msk=last,
@@ -603,6 +636,10 @@ class NotificationService:
             delivery_failures=self._last_delivery_failures,
             sent_last_hour=sent,
             max_per_hour=self._settings.max_per_hour,
+            interval_seconds=self.interval_seconds,
+            last_cycle_seconds=duration,
+            last_start_interval_seconds=start_interval,
+            oldest_pending_age_seconds=oldest_age,
         )
 
     def manual_check(self) -> "CheckResult":
@@ -626,16 +663,24 @@ class NotificationService:
         snap = self.status_snapshot()
         last = snap.last_success_msk or "ещё не было"
         pending, discarded = self._storage.notification_queue_status()
+        duration = f"{snap.last_cycle_seconds:.1f} с" if snap.last_cycle_seconds is not None else "ещё не измерена"
+        interval = f"{snap.last_start_interval_seconds:.1f} с" if snap.last_start_interval_seconds is not None else "ещё не измерен"
+        oldest = f"{snap.oldest_pending_age_seconds} с" if snap.oldest_pending_age_seconds is not None else "нет"
         return (
             "Состояние уведомлений:\n"
             f"Пауза: {'да' if snap.paused else 'нет'}\n"
             f"Последняя удачная проверка: {last}\n"
+            f"Пауза после цикла: {snap.interval_seconds:g} с\n"
+            f"Длительность последнего цикла: {duration}\n"
+            f"Фактический интервал запусков: {interval}\n"
             f"Последняя ошибка: {snap.last_error or 'нет'}\n"
             f"GET-перепроверки в последнем цикле: сбоев {snap.get_failures}, "
             f"исчезнувших лотов (404) — {snap.disappeared}\n"
             f"Ошибок доставки: {snap.delivery_failures}\n"
             f"Отправлено за последний час: {snap.sent_last_hour} из {snap.max_per_hour}\n"
             f"В очереди: {pending}; истекло/отменено: {discarded}. "
+            f"Самый старый кандидат в очереди: {oldest}.\n"
+            "Наблюдение ботом — обработка выборки; свежесть кэша источника неизвестна. "
             "Исчезновение лота не доказывает продажу."
         )
 

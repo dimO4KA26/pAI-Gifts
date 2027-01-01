@@ -136,6 +136,18 @@ def main() -> int:
         print(_BAD_TOKEN_INSTRUCTION)
         return 1
 
+    from bot.process_lock import ProcessAlreadyRunning, ProcessLock
+
+    try:
+        with ProcessLock(Path("data") / "bot.db.lock"):
+            return _run_configured(token, owner_id_text, auth_key)
+    except ProcessAlreadyRunning:
+        print("Бот уже запущен с этой базой data/bot.db. Остановите другой процесс.")
+        return 1
+
+
+def _run_configured(token: str, owner_id_text: Optional[str], auth_key: Optional[str]) -> int:
+    """Build resources only while main owns the database's process lock."""
     # Импорты «тяжёлых» слоёв — только после проверки токена: без токена
     # бот гарантированно не падает с traceback.
     from aiogram.exceptions import TelegramNetworkError, TelegramUnauthorizedError

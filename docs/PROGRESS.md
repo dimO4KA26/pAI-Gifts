@@ -7,6 +7,52 @@
 
 ## Что сделано
 
+### PR 3 — измерения задержек и один процесс
+
+- PR #17 слит владельцем; `git fetch origin` подтвердил `origin/main`
+  `676a764` и наличие PR 2 HEAD `588dfd5` в его истории. Новая ветка
+  `pr3-notification-reliability`, стабильный каталог `/workspace/pAI-Gifts`.
+  База до изменений: **823 passed in 28.43s**.
+- Сохранена пауза после цикла, без повышения частоты запросов. `/status`
+  показывает длительность последнего цикла, измеренный интервал start-to-start
+  и возраст самого старого кандидата из постоянной очереди. В алерте отдельно
+  время наблюдения события ботом и успешного GET в UTC; свежесть кэша неизвестна.
+- До SQLite/HTTP/polling устанавливается OS-блокировка `data/bot.db.lock`.
+  Второй процесс с той же базой получает отказ; после исключения или аварийного
+  завершения lock освобождается. Файл не удаляется (защита от гонки inode).
+  POSIX flock / Windows msvcrt, без новых зависимостей.
+- Воспроизведён обход Retry-After следующим endpoint и конкурентным caller:
+  6 новых сценариев сначала падали (новый запрос в 1005/1006 вместо 1012).
+  Общий монотонный cooldown сохраняется даже после последней попытки;
+  последовательности запросов сериализованы. Stop прерывает ожидание.
+- TDD Task 1: новый модуль отсутствовал (RED), после реализации тесты lock/
+  main — **24 passed in 4.69s**. Task 2: 4 RED, затем уведомления/web API —
+  **115 passed in 20.23s**. Task 3: Thermos — **65 passed in 0.83s**.
+- Дизайн/план: `docs/superpowers/specs/2027-01-01-notification-reliability-design.md`
+  и `docs/superpowers/plans/2027-01-01-notification-reliability.md`.
+  Полная проверка перед ревью: **838 passed in 30.15s**; `compileall`,
+  `node --check webapp/app.js`, `bash -n start.sh`, `git diff --check 676a764`
+  — exit 0. Независимое read-only ревью `676a764..977aa2b` завершено:
+  Critical 0, Important 0, Minor 1. Независимый прогон — **838 passed in
+  40.96s**, range diff --check — exit 0. Ревьюер считает ветку готовой к merge.
+- Отложено Minor (подтверждено исполнителем): OSError при создании `data/`
+  или открытии `data/bot.db.lock` выходит traceback вместо прежней понятной
+  инструкции. Пример: `data` — обычный файл. Запуск безопасно прекращается
+  до SQLite/HTTP, но диагностика хуже; нужны отдельные регрессии и обработчик
+  ошибок именно захвата lock, без продолжения незаблокированного запуска.
+  Блокирующих исправлений по ревью нет; повторное ревью не требовалось.
+  Финальный прогон перед push — **838 passed in 40.06s**; compileall,
+  node --check, bash -n и range diff --check — exit 0.
+- Ветка `pr3-notification-reliability` успешно отправлена; создан **PR #18**:
+  https://github.com/dimO4KA26/pAI-Gifts/pull/18. Minor явно указан в описании.
+  `main` не менялся, PR не сливался; PR 4 ждёт merge владельцем.
+  Recovery bundle `/workspace/pAI-Gifts-pr3.bundle` обновляется после
+  финального коммита публикации; инструкция `/workspace/pAI-Gifts-pr3-RECOVERY.md`.
+- Не проверено: живые Oracle/RAM, Telegram/Thermos, реальные Flood-wait,
+  Windows msvcrt и длительная нагрузка. Блокировка не защищает от отдельной
+  копии проекта с другой БД и тем же токеном. Окно повтора Telegram/SQLite
+  сохраняется; не обещаем exactly-once. Mini App и зависимости не менялись.
+
 ### PR 2 — последняя наблюдаемая цена и постоянная очередь
 
 - База: PR #16 слит, `git fetch origin` подтвердил `origin/main` = `fc7ca1a`.

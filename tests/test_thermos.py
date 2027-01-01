@@ -395,6 +395,141 @@ class TestBestBuyOrder:
 
 class TestErrors:
     @pytest.mark.parametrize("status", [429, 503])
+    @pytest.mark.parametrize("header", ["7", "Fri, 01 Jan 2027 00:16:52 GMT"])
+    def test_retry_after_on_exhausted_call_delays_next_endpoint(self, status, header):
+        from datetime import datetime, timezone
+
+        base = datetime(2027, 1, 1, tzinfo=timezone.utc).timestamp()
+        clock = FakeClock()
+        started = []
+
+        def failed(request):
+            started.append(clock.now)
+            clock.advance(5)
+            return httpx.Response(status, headers={"Retry-After": header})
+
+        def success(request):
+            started.append(clock.now)
+            return json_response(load_sample("search_empty.json"))
+
+        source, _, _ = make_source(
+            [failed, success], clock=clock, max_retries=0,
+            wall_clock=lambda: base + clock.now,
+        )
+        with pytest.raises(SourceHTTPError):
+            source.list_collections()
+        # The next filter/manual endpoint is a new call, not a retry.
+        source.search_lots(SearchFilters())
+        assert started == [1000, 1012]
+        assert clock.sleeps == [7]
+
+    def test_concurrent_caller_cannot_reserve_start_before_cooldown_is_known(self):
+        import threading
+
+        clock = FakeClock()
+        first_started, second_waiting = threading.Event(), threading.Event()
+        started, errors = [], []
+
+        class ObservedLock:
+            def __init__(self):
+                self.lock = threading.RLock()
+
+            def __enter__(self):
+                if threading.current_thread().name == "caller-B":
+                    second_waiting.set()
+                self.lock.acquire()
+
+            def __exit__(self, *args):
+                self.lock.release()
+
+        def failed(request):
+            started.append(clock.now)
+            first_started.set()
+            assert second_waiting.wait(2)
+            clock.advance(5)
+            return httpx.Response(429, headers={"Retry-After": "7"})
+
+        def success(request):
+            started.append(clock.now)
+            return json_response(load_sample("search_empty.json"))
+
+        source, _, _ = make_source([failed, success], clock=clock, max_retries=0)
+        source._request_lock = ObservedLock()
+
+        def first():
+            try:
+                source.list_collections()
+            except Exception as exc:
+                errors.append(exc)
+
+        def second():
+            try:
+                source.search_lots(SearchFilters())
+            except Exception as exc:
+                errors.append(exc)
+
+        a = threading.Thread(target=first, name="caller-A")
+        b = threading.Thread(target=second, name="caller-B")
+        a.start()
+        try:
+            assert first_started.wait(2)
+            b.start()
+            a.join(3)
+            b.join(3)
+            assert not a.is_alive() and not b.is_alive()
+            assert len(errors) == 1 and isinstance(errors[0], SourceHTTPError)
+            assert started == [1000, 1012]
+        finally:
+            second_waiting.set()
+            a.join(3)
+            if b.ident is not None:
+                b.join(3)
+
+    def test_stop_interrupts_shared_cooldown_before_next_http(self):
+        import threading
+        from bot.sources.thermos import ThermosSource
+
+        waiting = threading.Event()
+
+        class ObservedStop(threading.Event):
+            def wait(self, timeout=None):
+                waiting.set()
+                return super().wait(timeout)
+
+        stop = ObservedStop()
+        requests, errors = [], []
+
+        def failed(request):
+            requests.append(request)
+            return httpx.Response(429, headers={"Retry-After": "300"})
+
+        client = httpx.Client(transport=httpx.MockTransport(failed))
+        source = ThermosSource(client=client, max_retries=0, stop_event=stop,
+                               min_pause_seconds=0)
+        with pytest.raises(SourceHTTPError):
+            source.list_collections()
+
+        def next_call():
+            try:
+                source.search_lots(SearchFilters())
+            except Exception as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=next_call)
+        worker.start()
+        try:
+            assert waiting.wait(1)
+            stop.set()
+            worker.join(2)
+            assert not worker.is_alive()
+            assert len(requests) == 1
+            assert len(errors) == 1 and isinstance(errors[0], SourceNetworkError)
+        finally:
+            stop.set()
+            worker.join(2)
+            client.close()
+
+    @pytest.mark.parametrize("status", [429, 503])
     def test_http_date_wait_is_measured_at_response_receipt(self, status):
         from datetime import datetime, timezone
         from email.utils import format_datetime

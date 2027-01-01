@@ -37,6 +37,31 @@ def startup_env(monkeypatch, tmp_path: Path):
 
 
 class TestMainStartup:
+    def test_duplicate_start_does_not_open_database_or_poll(
+        self, startup_env, monkeypatch, capsys, tmp_path,
+    ):
+        from bot.process_lock import ProcessLock
+
+        def unexpected(*args, **kwargs):
+            pytest.fail("second process must stop before database/network/polling")
+
+        monkeypatch.setattr("bot.storage.database.FilterStorage", unexpected)
+        monkeypatch.setattr("bot.telegram.app.run_bot", unexpected)
+        with ProcessLock(tmp_path / "data" / "bot.db.lock"):
+            assert bot_main.main() == 1
+        assert "уже запущен" in capsys.readouterr().out
+        assert not (tmp_path / "data" / "bot.db").exists()
+
+    def test_startup_error_releases_process_guard(self, startup_env, monkeypatch):
+        def broken(**kwargs):
+            raise RuntimeError("polling failed")
+
+        monkeypatch.setattr("bot.telegram.app.run_bot", broken)
+        with pytest.raises(RuntimeError, match="polling failed"):
+            bot_main.main()
+        monkeypatch.setattr("bot.telegram.app.run_bot", lambda **kwargs: 0)
+        assert bot_main.main() == 0
+
     def test_reaches_run_bot_creates_db_and_closes_storage(
         self, startup_env, monkeypatch, tmp_path: Path
     ) -> None:
