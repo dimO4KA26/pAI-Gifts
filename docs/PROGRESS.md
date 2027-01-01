@@ -24,7 +24,22 @@
 - TDD: source RED 41 missing-module, GREEN 41; уточнения builder check
   RED 5/39, затем source+architecture **52 passed**. Storage/service/analysis
   RED 29 отсутствующих API, GREEN **29 passed**. Полный pytest —
-  **911 passed in 54.10s**. Интеграция/документация/ревью ещё выполняются.
+  **911 passed in 54.10s**.
+- Сбор подключён после доставки в существующем worker, без новых потоков;
+  общий stop event, ресурсы закрываются и после ошибки запуска. TONCENTER_ENABLED
+  пусто/0 по умолчанию; неверное значение/нет автоцикла — без клиента.
+  /sales доступна только владельцу и читает только локальную историю.
+- Интеграция TDD: **11 failed/15 passed** до кода, затем **84 passed**
+  (integration/main/notifications/architecture). Полный прогон выявил
+  переполнение /help: **1 failed/921 passed**. Причина — 4389 UTF-16 units;
+  справка сокращена без удаления команд/оговорок, router/integration **32 passed**.
+- Live: простой последний nft_purchase sort=desc снова HTTP 200; оконные
+  start/end_utime asc/desc и неограниченный asc — HTTP 500 с server timeout.
+  End-to-end оконная догрузка в живой API **не прошла**; это явно отмечено
+  в docs/API_TONCENTER.md, сбор остаётся выключенным по умолчанию.
+  После исправления справки полный pytest — **922 passed in 27.79s**;
+  compileall, node --check, bash -n и diff --check — exit 0.
+  Независимое read-only ревью ещё выполняется.
 
 ### PR 3 — измерения задержек и один процесс
 

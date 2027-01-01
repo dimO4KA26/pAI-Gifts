@@ -19,6 +19,7 @@ from bot.services.formatting import TELEGRAM_MAX_LENGTH, truncate_for_telegram
 from bot.services.gift_service import GiftService
 from bot.services.links import Reply, is_valid_url
 from bot.services.notification_service import NotificationService
+from bot.services.sales_service import SalesService
 from bot.services.texts import (
     DENIAL_TEXT,
     FILTERS_UNAVAILABLE_TEXT,
@@ -66,6 +67,7 @@ class MessageRouter:
         mini_app_url: Optional[str] = None,
         scanner_service=None,
         monochrome_syncer=None,
+        sales_service: Optional[SalesService] = None,
     ) -> None:
         self._access = access
         # Адрес Mini App: принимается только https:// (проверка здесь и в main.py).
@@ -85,6 +87,7 @@ class MessageRouter:
         self._scanner = scanner_service
         # Необязателен: без него /monochrome отвечает «недоступен».
         self._monochrome = monochrome_syncer
+        self._sales = sales_service
 
     def handle_message(self, text: Optional[str], user_id: int) -> str:
         """Готовый текст ответа на сообщение (обратная совместимость).
@@ -135,6 +138,10 @@ class MessageRouter:
             return self._with_buttons(self._gift.deal_reply(args))
         if command == "models":
             return Reply(text=truncate_for_telegram(self._gift.models(args)))
+        if command == "sales":
+            text = (self._sales.history(args) if self._sales is not None
+                    else "История on-chain не настроена; чистый результат неизвестен.")
+            return Reply(text=truncate_for_telegram(text))
         if command == "scan":
             if self._scanner is None:
                 return Reply(text=truncate_for_telegram(SCAN_UNAVAILABLE_TEXT))
