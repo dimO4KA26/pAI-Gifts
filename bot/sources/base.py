@@ -14,6 +14,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
 from typing import Optional
+from typing import Protocol
 
 from .models import (
     BuyOrderResult,
@@ -21,6 +22,7 @@ from .models import (
     CollectionAttributes,
     Lot,
     SearchResult,
+    SalesPage,
 )
 
 
@@ -98,3 +100,14 @@ class GiftSource(ABC):
         markets — список площадок, среди которых смотреть заявки.
         depth — глубина выборки (1..10, по умолчанию 1).
         """
+
+
+class SalesSource(Protocol):
+    """Descending raw pages; time bounds filter locally, never in HTTP query."""
+    """Separate history capability; a listing source need not provide sales."""
+
+    def fetch_sales(
+        self, *, start_utime: int, end_utime: int,
+        cursor: Optional[str] = None, limit: int = 100,
+        wait_until_ready: bool = True,
+    ) -> SalesPage: ...

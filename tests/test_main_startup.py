@@ -94,6 +94,74 @@ class TestMainStartup:
         assert (tmp_path / "data" / "bot.db").is_file()
 
 
+@pytest.mark.parametrize("setting", [None, "", "0", "true", "garbage"])
+def test_disabled_or_invalid_sales_never_creates_http_client(startup_env, monkeypatch, setting):
+    if setting is None:
+        monkeypatch.delenv("TONCENTER_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("TONCENTER_ENABLED", setting)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("disabled history must not allocate a TON Center client")
+
+    monkeypatch.setattr("bot.sources.toncenter.ToncenterSource", unexpected)
+
+    def polling(**kwargs):
+        text = kwargs["service"].handle_message("/sales 0:" + "ab"*32, 424242)
+        assert "выключен" in text
+        return 0
+
+    monkeypatch.setattr("bot.telegram.app.run_bot", polling)
+    assert bot_main.main() == 0
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_enabled_sales_is_wired_and_closed_once_even_on_startup_failure(
+    startup_env, monkeypatch, failure,
+):
+    monkeypatch.setenv("TONCENTER_ENABLED", "1")
+    closed = []
+
+    class Source:
+        def set_stop_event(self, event):
+            self.event = event
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr("bot.sources.toncenter.ToncenterSource", Source)
+
+    def polling(**kwargs):
+        notifications = kwargs["notifications"]
+        assert notifications._sales_collector is kwargs["service"]._sales._collector
+        assert notifications._sales_collector._source.event is notifications.stop_event
+        if failure:
+            raise RuntimeError("polling failed")
+        kwargs["close_service"]()
+        return 0
+
+    monkeypatch.setattr("bot.telegram.app.run_bot", polling)
+    if failure:
+        with pytest.raises(RuntimeError, match="polling failed"):
+            bot_main.main()
+    else:
+        assert bot_main.main() == 0
+    assert closed == [True]
+
+
+def test_enabled_sales_without_background_cycle_is_not_created(startup_env, monkeypatch, capsys):
+    monkeypatch.setenv("TONCENTER_ENABLED", "1")
+    monkeypatch.setenv("CHECK_INTERVAL_SECONDS", "invalid")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("history requires the existing background worker")
+
+    monkeypatch.setattr("bot.sources.toncenter.ToncenterSource", unexpected)
+    monkeypatch.setattr("bot.telegram.app.run_bot", lambda **kwargs: 0)
+    assert bot_main.main() == 0
+    assert "TONCENTER" in capsys.readouterr().out
+
+
 def test_invalid_notification_settings_do_not_crash(
     startup_env, monkeypatch, tmp_path, capsys
 ):

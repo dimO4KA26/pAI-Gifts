@@ -161,3 +161,30 @@ class SearchResult:
     count: int
     page: Optional[int] = None
     pages: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class CompletedSale:
+    """A finalized observed purchase, not a listing or a promised resale.
+
+    No buyer/seller identity or wallet addresses are retained.
+    """
+
+    source: str
+    trace_id: str
+    action_id: str
+    nft_address: str
+    price_nano: int
+    occurred_at: int
+    collection_address: Optional[str] = None
+    marketplace: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class SalesPage:
+    sales: tuple[CompletedSale, ...]
+    next_cursor: Optional[str]
+    action_count: int
+    # Raw bounds include filtered/unsupported actions, not only accepted sales.
+    oldest_utime: Optional[int] = None
+    newest_utime: Optional[int] = None

@@ -25,6 +25,7 @@ from bot.services.filter_service import (
 from bot.services.links import Button, Reply
 from bot.services.lot_selection import sample_note
 from bot.services.scanner_service import ScannerService, format_scan_hit, options_from_rule
+from bot.services.sales_service import SalesCollector
 from bot.services.ton_units import format_ton
 from bot.sources.exceptions import SourceError, SourceHTTPError
 from bot.storage.database import FilterStorage, SavedFilter
@@ -104,6 +105,7 @@ class NotificationService:
         delivery_clock: Callable[[], float] = time.monotonic,
         delivery_wait: Optional[Callable[[float], bool]] = None,
         cycle_clock: Callable[[], float] = time.monotonic,
+        sales_collector: Optional[SalesCollector] = None,
     ) -> None:
         self._owner_id = owner_id
         if settings.interval_seconds <= 0:
@@ -127,6 +129,9 @@ class NotificationService:
         self._failure_warning_sent = False
         self._state_lock = threading.Lock()
         self._stop_event = stop_event if stop_event is not None else threading.Event()
+        self._sales_collector = sales_collector
+        if self._sales_collector is not None:
+            self._sales_collector.set_stop_event(self._stop_event)
         self._delivery_clock = delivery_clock
         self._delivery_wait = delivery_wait or self._stop_event.wait
         self._last_delivery_attempt: Optional[float] = None
@@ -177,6 +182,11 @@ class NotificationService:
                 close()
         except Exception:  # noqa: BLE001 — cleanup не маскирует остановку
             logger.exception("не удалось прервать запросы источника")
+        if self._sales_collector is not None:
+            try:
+                self._sales_collector.stop()
+            except Exception:
+                logger.exception("не удалось прервать on-chain history")
 
     def wait_interval(self) -> bool:
         """Ждать следующего цикла, пробуждаясь сразу при остановке."""
@@ -221,6 +231,15 @@ class NotificationService:
                     sent += self._check_scan_rules(issues)
                 if not self._is_paused() and not self._is_stopped():
                     sent += self._drain_outbox(issues)
+
+                # Optional history is lower priority than alert delivery and
+                # shares this worker/stop event, not another polling process.
+                if (self._sales_collector is not None
+                        and not self._is_paused() and not self._is_stopped()):
+                    try:
+                        self._sales_collector.sync_once()
+                    except Exception:
+                        logger.exception("on-chain history failed independently of alerts")
 
                 # Пауза/остановка прервали цикл: не называем его успешным и
                 # не стираем предыдущий статус. Частичные ошибки всё же видны.
@@ -682,6 +701,8 @@ class NotificationService:
             f"Самый старый кандидат в очереди: {oldest}.\n"
             "Наблюдение ботом — обработка выборки; свежесть кэша источника неизвестна. "
             "Исчезновение лота не доказывает продажу."
+            "\n" + (self._sales_collector.status_text() if self._sales_collector is not None
+                     else "Сбор TON Center выключен.")
         )
 
     def test_reply(self) -> Reply:

@@ -160,6 +160,7 @@ def _run_configured(token: str, owner_id_text: Optional[str], auth_key: Optional
     from bot.services.message_router import MessageRouter
     from bot.services.monochrome_catalog import MonochromeSyncer
     from bot.services.scanner_service import ScannerService
+    from bot.services.sales_service import SalesCollector, SalesService
     from bot.sources.thermos import ThermosSource
     from bot.storage.database import FilterStorage
     from bot.telegram.app import run_bot
@@ -175,18 +176,21 @@ def _run_configured(token: str, owner_id_text: Optional[str], auth_key: Optional
         return 1
 
     source = None
+    history_source = None
     source_close_called = False
 
     def close_source() -> None:
         """Закрыть источник не более одного раза на любой пути запуска."""
         nonlocal source_close_called
-        if source is None or source_close_called:
+        if source_close_called:
             return
         source_close_called = True
-        try:
-            source.close()
-        except Exception:  # noqa: BLE001 — cleanup не должен ронять запуск
-            logging.getLogger(__name__).exception("не удалось закрыть источник")
+        for resource in (history_source, source):
+            if resource is not None:
+                try:
+                    resource.close()
+                except Exception:  # cleanup must still close the other resource
+                    logging.getLogger(__name__).exception("не удалось закрыть источник")
 
     try:
         source = ThermosSource(auth_key=auth_key)
@@ -205,6 +209,10 @@ def _run_configured(token: str, owner_id_text: Optional[str], auth_key: Optional
         )
         monochrome_syncer = MonochromeSyncer(storage)
         notifications = None
+        sales_collector = None
+        sales_setting = (os.getenv("TONCENTER_ENABLED") or "").strip()
+        if sales_setting not in ("", "0", "1"):
+            print("ВНИМАНИЕ: TONCENTER_ENABLED должен быть 0 или 1 — сбор истории выключен.")
         try:
             interval = float(os.getenv("CHECK_INTERVAL_SECONDS") or "60")
             max_hour = int(os.getenv("MAX_NOTIFICATIONS_PER_HOUR") or "10")
@@ -217,11 +225,20 @@ def _run_configured(token: str, owner_id_text: Optional[str], auth_key: Optional
             )
         else:
             if access.owner_id is not None:
+                if sales_setting == "1":
+                    from bot.sources.toncenter import ToncenterSource
+
+                    history_source = ToncenterSource()
+                    sales_collector = SalesCollector(history_source, storage)
                 notifications = NotificationService(
                     source, storage, None, settings=NotificationSettings(interval, max_hour),
                     owner_id=access.owner_id,
                     scanner=scanner_service,
+                    sales_collector=sales_collector,
                 )
+        if sales_setting == "1" and sales_collector is None:
+            print("ВНИМАНИЕ: TONCENTER_ENABLED=1, но автоцикл не запущен — сбор истории выключен.")
+        sales_service = SalesService(storage, sales_collector)
         gift_service = GiftService(source)
         mini_app_url: Optional[str] = None
         web_server = None
@@ -257,6 +274,7 @@ def _run_configured(token: str, owner_id_text: Optional[str], auth_key: Optional
             mini_app_url=mini_app_url,
             scanner_service=scanner_service,
             monochrome_syncer=monochrome_syncer,
+            sales_service=sales_service,
         )
 
         try:

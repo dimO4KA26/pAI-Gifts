@@ -7,6 +7,112 @@
 
 ## Что сделано
 
+### PR 4 — ограниченная on-chain история (в работе)
+
+#### Обновление по 4.txt: descending + watermark
+
+- Два Important опубликованы коммитом `e6ad474` в той же ветке; свежий
+  целевой baseline перед изменением обхода — **66 passed in 0.95s**.
+- Оконный HTTP заменён на `sort=desc&limit=100` + cursor без start/end_utime;
+  времена фильтруются локально. Сырые min/max охватывают и исключённые действия.
+  Только finalized, строгие bool success/is_purchase, TON, без угадывания рынка.
+- SQLite: nullable watermark с миграцией старого ascending checkpoint через
+  replay, без удаления продаж/фильтров. Страница/курсор/границы/watermark атомарны.
+  Бюджет max_pages (по умолчанию 1, 1..10); частичный хвост переживает рестарт,
+  watermark продвигается лишь после полного диапазона. Overlap 600s и задержка
+  конца 300s сохранены. Равные секунды границы дочитываются через cursor.
+- TDD source **7 failed/49 passed → 56 passed**; progress API/migration/collector
+  **36 failed/6 passed → 111 passed**, дополнительные регрессии HTTP/интеграции
+  и cooldown после сохранённой страницы — **115 passed in 1.47s**.
+  Промежуточный полный pytest — **957 passed in 34.61s** (до последних 4 тестов).
+- Live 2027-01-01: две страницы desc по 100 действий, HTTP **200/200**,
+  **1,002/0,669 с**, 441636/444045 байт, next_cursor в обеих. Реальный адаптер
+  + временная SQLite: **200/200**, **0,933/0,541 с**, 87/100 принятых покупок,
+  187 сохранено, курсор хвоста сохранён, watermark=0/complete=false, ошибок нет.
+  Прежний timeout-маршрут больше не используется. Полный 24h catch-up,
+  полнота индекса, Telegram/Windows/Oracle и длительная нагрузка не проверены.
+- Draft сохраняется; `main` не менялся, PR 5 не начинался.
+- Код descending сохранён в `3713055`. Свежий полный pytest —
+  **961 passed in 57.74s**; `python3 -m compileall -q bot tests`,
+  `node --check webapp/app.js`, `bash -n start.sh`, `git diff --check dc237e4`
+  — exit 0.
+- Независимое read-only ревью `dc237e4..3713055` завершено: Critical 0,
+  Important 1, Minor 0; независимый pytest **961 passed in 62.79s**,
+  range diff check exit 0. Important: большой откат часов удалял ранее
+  сохранённые продажи как «будущие» при сохранённом watermark. Воспроизведено
+  тестом ошибки сети + reopen + восстановления часов (RED **1 failed**).
+  Исправлено: будущие относительно часов записи скрываются на чтении, а не
+  физически удаляются; retention/cap сохранены. GREEN с storage **15 passed**.
+  Повторного ревью после fix не было; финальный полный pytest —
+  **962 passed in 28.33s**, compileall/node/bash/range diff — exit 0.
+- Ограничения, принятые при ревью: порядок LT не доказывает локальность
+  trace-time; late indexing за overlap, истёкшие cursor и способность догнать
+  feed не гарантированы. Полный 24h/live deployment не проверены. Точный NFT,
+  unknown market/off-chain и отсутствие ranking PR 5 намеренны; PR3 lock Minor
+  остаётся отдельным. Новых отложенных Minor нет. Checkout/ignored ledgers
+  сохраняются.
+- Опубликованы `e6ad474` (два прежних Important), `3713055` (descending),
+  `8cb5ef2` (clock rollback) в `pr4-onchain-sales`; описание PR #19 обновлено
+  через REST (gh pr edit упал на deprecated Projects GraphQL). PR открыт,
+  **Draft**, не сливался; `main` остался `dc237e4`. Recovery bundle
+  `/workspace/pAI-Gifts-pr4.bundle` проверен `git bundle verify` и независимым
+  clone с совпадением HEAD `8cb5ef2`; после этого документационного коммита
+  bundle обновляется/проверяется повторно до выдачи отчёта. Инструкция:
+  `/workspace/pAI-Gifts-pr4-RECOVERY.md`. Bundles PR 2/3 не менялись.
+
+#### История первоначальной реализации и ревью (оконный обход заменён выше)
+
+- PR #18 слит владельцем: база `dc237e4`, ветка `pr4-onchain-sales`.
+  Чистая база — **838 passed in 33.44s**; стабильный checkout сохранён.
+- Новый отдельный SalesSource/TON Center v3: только finalized успешные
+  nft_purchase; без личных данных, API key и загрузки metadata URLs.
+  Проверяется mainnet адрес/CRC, целые нанотоны, время и состав страницы.
+  HTTP старты сериализованы >=1s; 429/503 Retry-After сохраняется между вызовами.
+- Страница и исходные временные границы/курсор — одна SQLite-транзакция;
+  composite dedup, retention 30 суток/10000 записей глобально, read-time age
+  filter даже при выключенном сборе. Одна страница за цикл, overlap 600s.
+- Только точное совпадение NFT. Расчёт net в анализаторе допускает лишь replay
+  >=3 наблюдавшихся событий с фактическими расходами, привязанными к каждому
+  событию/адресу/цене/времени и цене входа. В публичном feed этих расходов нет.
+- TDD: source RED 41 missing-module, GREEN 41; уточнения builder check
+  RED 5/39, затем source+architecture **52 passed**. Storage/service/analysis
+  RED 29 отсутствующих API, GREEN **29 passed**. Полный pytest —
+  **911 passed in 54.10s**.
+- Сбор подключён после доставки в существующем worker, без новых потоков;
+  общий stop event, ресурсы закрываются и после ошибки запуска. TONCENTER_ENABLED
+  пусто/0 по умолчанию; неверное значение/нет автоцикла — без клиента.
+  /sales доступна только владельцу и читает только локальную историю.
+- Интеграция TDD: **11 failed/15 passed** до кода, затем **84 passed**
+  (integration/main/notifications/architecture). Полный прогон выявил
+  переполнение /help: **1 failed/921 passed**. Причина — 4389 UTF-16 units;
+  справка сокращена без удаления команд/оговорок, router/integration **32 passed**.
+- Live: простой последний nft_purchase sort=desc снова HTTP 200; оконные
+  start/end_utime asc/desc и неограниченный asc — HTTP 500 с server timeout.
+  End-to-end оконная догрузка в живой API **не прошла**; это явно отмечено
+  в docs/API_TONCENTER.md, сбор остаётся выключенным по умолчанию.
+  После исправления справки полный pytest — **922 passed in 27.79s**;
+  compileall, node --check, bash -n и diff --check — exit 0.
+  Свежий прогон перед публикацией — **922 passed in 28.03s**.
+- Опубликован **Draft PR #19**:
+  https://github.com/dimO4KA26/pAI-Gifts/pull/19, ветка `pr4-onchain-sales`.
+  Независимое read-only ревью `dc237e4..1edc4b8`: Critical 0, Important 2,
+  Minor 0; независимый полный pytest **922 passed in 42.88s**, range check exit 0.
+- Оба Important воспроизведены и исправлены в одном test-first проходе:
+  некорректный success (missing/null/string/int/object) теперь SourceParseError;
+  mixed page не сохраняет ни покупку, ни новый курсор (RED **10 failed/46 passed**,
+  GREEN **56 passed**). Non-waiting fetch атомарно откладывает фоновые запросы
+  при busy/cooldown без ожидания и без fake empty success; 429/503 на 3600s не
+  блокируют следующий автоалерт (RED **3 failed/56 passed**, GREEN **66 passed**).
+  Итоговый полный pytest — **934 passed in 28.35s**; compileall, node --check,
+  bash -n и diff --check — exit 0. Повторного независимого ревью не было;
+  исправления подтверждены регрессиями и полным suite.
+- Draft не предназначен для merge: live оконная догрузка не прошла.
+  `main` не менялся, PR 5 не начинался. Нет отложенных Minor по ревью PR 4;
+  унаследованное замечание PR 3 про диагностику lock остаётся за рамками.
+  Recovery: `/workspace/pAI-Gifts-pr4.bundle` и
+  `/workspace/pAI-Gifts-pr4-RECOVERY.md`; финальный bundle обновляется после
+  публикационных коммитов. Предварительный bundle восстановлен независимым clone.
+
 ### PR 3 — измерения задержек и один процесс
 
 - PR #17 слит владельцем; `git fetch origin` подтвердил `origin/main`
