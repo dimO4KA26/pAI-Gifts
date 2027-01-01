@@ -32,6 +32,8 @@ strict successful purchases in TON are saved; no marketplace inference.
   must not terminate early. On completion advance watermark to frozen end.
 - Restart each completed scan at the newest page, so newer events omitted above
   the frozen end are eligible next scan. Clock rollback cannot lower watermark.
+- Clock rollback hides relative-future saved observations at read time, never
+  physically deletes them; clock recovery restores visibility without replay.
 - Legacy rows (NULL watermark) discard the incompatible ascending cursor and
   replay from latest descending to the old window_start, retaining all sales.
   Never treat legacy partial end as completed coverage.

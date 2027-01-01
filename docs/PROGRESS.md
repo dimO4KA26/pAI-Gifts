@@ -31,8 +31,26 @@
   187 сохранено, курсор хвоста сохранён, watermark=0/complete=false, ошибок нет.
   Прежний timeout-маршрут больше не используется. Полный 24h catch-up,
   полнота индекса, Telegram/Windows/Oracle и длительная нагрузка не проверены.
-- Draft сохраняется; повторное независимое ревью обновления и финальные
-  проверки/публикация описаны ниже после выполнения. `main` не менялся.
+- Draft сохраняется; `main` не менялся, PR 5 не начинался.
+- Код descending сохранён в `3713055`. Свежий полный pytest —
+  **961 passed in 57.74s**; `python3 -m compileall -q bot tests`,
+  `node --check webapp/app.js`, `bash -n start.sh`, `git diff --check dc237e4`
+  — exit 0.
+- Независимое read-only ревью `dc237e4..3713055` завершено: Critical 0,
+  Important 1, Minor 0; независимый pytest **961 passed in 62.79s**,
+  range diff check exit 0. Important: большой откат часов удалял ранее
+  сохранённые продажи как «будущие» при сохранённом watermark. Воспроизведено
+  тестом ошибки сети + reopen + восстановления часов (RED **1 failed**).
+  Исправлено: будущие относительно часов записи скрываются на чтении, а не
+  физически удаляются; retention/cap сохранены. GREEN с storage **15 passed**.
+  Повторного ревью после fix не было; финальный полный pytest —
+  **962 passed in 28.33s**, compileall/node/bash/range diff — exit 0.
+- Ограничения, принятые при ревью: порядок LT не доказывает локальность
+  trace-time; late indexing за overlap, истёкшие cursor и способность догнать
+  feed не гарантированы. Полный 24h/live deployment не проверены. Точный NFT,
+  unknown market/off-chain и отсутствие ranking PR 5 намеренны; PR3 lock Minor
+  остаётся отдельным. Новых отложенных Minor нет. Checkout/ignored ledgers
+  сохраняются. Финальная публикация и recovery фиксируются после проверки.
 
 #### История первоначальной реализации и ревью (оконный обход заменён выше)
 

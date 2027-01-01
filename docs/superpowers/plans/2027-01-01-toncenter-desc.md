@@ -49,6 +49,16 @@ external PR/recovery text and bundle under `/workspace`.
 - [x] Live 1–2 pages, then exercise real adapter + temporary SQLite and report
   HTTP status/timing/counts and limits without publishing raw identities.
 - [x] Update stale timeout notices, status wording, design/plan outcome.
-- [ ] Full pytest; compileall; node --check; bash -n; git diff --check.
+- [x] Full pytest; compileall; node --check; bash -n; git diff --check.
 - [ ] Review change; commit/push only PR branch; update Draft PR #19.
 - [ ] Refresh bundle, verify and independently clone/compare HEAD; short report.
+
+## Verification outcome
+
+Implementation `3713055`, preceding Important fixes `e6ad474` already pushed.
+Source RED7→GREEN, progress API RED36→GREEN, targeted115passed. Raw2pages200,
+adapter+SQLite2pages200,187stored,cursorpartial/watermark0. Independent review
+dc237e4..3713055: Critical0 Important1 Minor0,961passed62.79s. Clockrollback
+deletion fixed in one pass: persistent failed-fetch/reopen/recovery regression
+RED1→GREEN15 withstorage, full962passed28.33s; compileall/node/bash/rangediff exit0.
+No re-review after fix. Draft remains, full24hcatchup/production unverified.

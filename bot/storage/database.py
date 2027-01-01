@@ -629,8 +629,12 @@ class FilterStorage:
                 """, (checkpoint.source, checkpoint.window_start, checkpoint.window_end,
                       checkpoint.cursor, checkpoint.complete, checkpoint.updated_at,
                       checkpoint.last_error, checkpoint.watermark))
-                conn.execute("DELETE FROM completed_sales WHERE occurred_at < ? OR occurred_at > ?",
-                             (now - SALES_RETENTION_SECONDS, now))
+                # A clock rollback must not erase genuine prior observations
+                # while the completed watermark still covers their range.
+                # Relative-future records remain hidden by list_sales until
+                # wall time catches up; retention and the global cap still apply.
+                conn.execute("DELETE FROM completed_sales WHERE occurred_at < ?",
+                             (now - SALES_RETENTION_SECONDS,))
                 conn.execute("""
                     DELETE FROM completed_sales WHERE rowid IN (
                         SELECT rowid FROM completed_sales

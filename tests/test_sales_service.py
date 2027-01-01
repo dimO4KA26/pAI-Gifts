@@ -177,6 +177,28 @@ def test_clock_rollback_does_not_regress_completed_watermark():
         assert storage.get_sales_checkpoint("toncenter").watermark == NOW-300
 
 
+def test_large_clock_rollback_failed_fetch_reopen_and_recovery_preserve_collected_sales(tmp_path):
+    path = tmp_path / "rollback.db"
+    sale = CompletedSale("toncenter", "t", "collected", ADDRESS, 1000000000, NOW-1800)
+    with FilterStorage(path) as storage:
+        storage.save_sales_page((sale,), SalesCheckpoint("toncenter", NOW-3600, NOW-300,
+                                None, True, NOW, watermark=NOW-300), now=NOW)
+        assert storage.list_sales(ADDRESS, now=NOW) == (sale,)
+        collector(Feed([SourceError("offline")]), storage, now=NOW-3600).sync_once()
+        state = storage.get_sales_checkpoint("toncenter")
+        assert state.watermark == NOW-300 and not state.complete
+        assert state.last_error == "SourceError"
+        # Hide relative-future data now, but do not physically erase observations.
+        assert storage.list_sales(ADDRESS, now=NOW-3600) == ()
+    with FilterStorage(path) as storage:
+        # This sale is outside the resumed lower bound and will not be fetched again.
+        assert storage.get_sales_checkpoint("toncenter").window_start == NOW-900
+        assert storage.list_sales(ADDRESS, now=NOW+60) == (sale,)
+        collector(Feed([SalesPage((), None, 0)]), storage, now=NOW+60).sync_once()
+        assert storage.list_sales(ADDRESS, now=NOW+60) == (sale,)
+        assert storage.get_sales_checkpoint("toncenter").watermark == NOW-300
+
+
 @pytest.mark.parametrize("budget", [0, -1, 11, True, 1.5])
 def test_invalid_page_budget_is_rejected(budget):
     with FilterStorage(":memory:") as storage:
