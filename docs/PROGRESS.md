@@ -51,7 +51,15 @@
   `node --check webapp/app.js`, `bash -n start.sh`, `git diff --check` — exit 0.
   Зависимости тестов переустановлены из requirements.txt после исчезновения
   временного каталога; новые зависимости в проект не добавлялись.
-  Публикация ещё выполняется; следующий этап только после merge PR 2.
+  Push `GIT_TERMINAL_PROMPT=0 git push -u origin
+  pr2-price-drop-notifications` завершился exit 128: GitHub-авторизация
+  отсутствует (`could not read Username`). PR не создан; `gh` в среде нет.
+  Код и тесты исправлений: коммит `72cb95a` поверх `b39d373`.
+  Ветка остаётся локально; для переноса используется полный Git bundle
+  `/workspace/pAI-Gifts-pr2.bundle`, инструкция
+  `/workspace/pAI-Gifts-pr2-RECOVERY.md` и описание PR
+  `/workspace/pAI-Gifts-pr2-PR.md`. Скачайте файлы до закрытия среды.
+  Следующий этап только после публикации и merge PR 2 владельцем.
 - Не проверено: живые Telegram/Thermos, реальные Flood-wait, Oracle VM,
   длительная работа и нагрузка. Mini App и зависимости не менялись.
 
