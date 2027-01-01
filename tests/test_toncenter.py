@@ -70,7 +70,7 @@ def test_finalized_purchase_maps_only_public_sale_fields():
 
 @pytest.mark.parametrize("updates", [
     {"type": "nft_transfer"}, {"type": "auction_bid"},
-    {"success": False}, {"success": 1},
+    {"success": False},
     {"finality": "pending"}, {"finality": "confirmed"},
 ])
 def test_non_completed_actions_do_not_become_sales(updates):
@@ -79,6 +79,15 @@ def test_non_completed_actions_do_not_become_sales(updates):
     })))
     assert page.sales == ()
     assert page.action_count == 1
+
+
+@pytest.mark.parametrize("success", [None, "true", 1, {}, "missing"])
+def test_malformed_purchase_success_is_a_page_error(success):
+    item = purchase(success=success)
+    if success == "missing":
+        del item["success"]
+    with pytest.raises(SourceParseError):
+        fetch(source_for(lambda r: httpx.Response(200, json={"actions": [item]})))
 
 
 @pytest.mark.parametrize("field,value", [
@@ -221,6 +230,32 @@ def test_stop_interrupts_cooldown_without_next_http():
         with pytest.raises(SourceError):
             future.result(timeout=2)
     assert len(requests) == 1
+
+
+def test_nonwaiting_fetch_defers_atomically_during_another_request():
+    from bot.sources.exceptions import SourceNotReady
+
+    entered = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        entered.set()
+        assert release.wait(2)
+        return httpx.Response(200, json={"actions": []})
+
+    source = source_for(handle)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(fetch, source)
+        assert entered.wait(2)
+        try:
+            with pytest.raises(SourceNotReady):
+                fetch(source, wait_until_ready=False)
+        finally:
+            release.set()
+        pending.result(timeout=2)
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("mode", ["network", "json", "http"])

@@ -12,7 +12,7 @@ from bot.services.common import NowProvider, utc_now
 from bot.services.sales_analysis import analyze_sales
 from bot.services.ton_units import format_ton
 from bot.sources.base import SalesSource
-from bot.sources.exceptions import SourceParseError
+from bot.sources.exceptions import SourceNotReady, SourceParseError
 from bot.sources.ton_address import normalize_ton_address
 from bot.storage.database import FilterStorage, SalesCheckpoint
 
@@ -66,7 +66,8 @@ class SalesCollector:
                 self._storage.save_sales_page((), checkpoint, now=now)
             page = self._source.fetch_sales(start_utime=checkpoint.window_start,
                                              end_utime=checkpoint.window_end,
-                                             cursor=checkpoint.cursor, limit=100)
+                                             cursor=checkpoint.cursor, limit=100,
+                                             wait_until_ready=False)
             if self._stop.is_set():
                 return 0
             if ((page.next_cursor is not None and page.next_cursor == checkpoint.cursor)
@@ -76,6 +77,10 @@ class SalesCollector:
                             complete=page.next_cursor is None, updated_at=now, last_error=None)
             self._storage.save_sales_page(page.sales, saved, now=now)
             return len(page.sales)
+        except SourceNotReady:
+            # Not an empty successful page and not an error: leave cursor,
+            # last success and actual provider error untouched for next cycle.
+            return 0
         except Exception as exc:  # history must never prevent delivery of alerts
             category = type(exc).__name__
             logger.warning("on-chain history page failed: %s", category)

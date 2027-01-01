@@ -13,6 +13,10 @@ class SourceError(Exception):
     """Базовая ошибка любого источника данных (площадки)."""
 
 
+class SourceNotReady(SourceError):
+    """No HTTP attempted: a non-waiting caller must retry on a later cycle."""
+
+
 class SourceParseError(SourceError):
     """Ответ площадки пришёл в неожиданном или неверном формате.
 

@@ -36,7 +36,8 @@ PR #18 слит, база `dc237e4`. Mini App, сделки и кошельки 
 collection_address optional, price_nano int, occurred_at int Unix UTC,
 marketplace optional. Без владельцев, адресов кошельков и сырых payload.
 `SalesPage`: sales tuple, next_cursor optional, action_count int.
-`SalesSource.fetch_sales(*, start_utime, end_utime, cursor=None, limit=100)`.
+`SalesSource.fetch_sales(*, start_utime, end_utime, cursor=None, limit=100,
+wait_until_ready=True)`; collector передаёт False, соблюдая deadline без ожидания.
 Общий адресный helper проверяет raw и friendly TON с CRC16; это проверка
 формата, не обращение к кошелькам. Нет совпадений по именам или метаданным.
 
@@ -69,7 +70,10 @@ Retention 30 суток и максимум 10000 последних запис�
 только к сохранённой выборке. Ошибка не двигает курсор; повтор безопасен.
 HTTP старты сериализованы, минимум 1s, timeout 15s; без немедленных retry:
 сеть/5xx повторяются следующим циклом, 429/503 сохраняют Retry-After (число
-или HTTP-date) для следующего вызова. Ожидания прерываются общим stop event.
+или HTTP-date) для следующего вызова. Фоновый collector использует атомарный
+non-waiting режим: SourceNotReady откладывает GET, не ждёт Retry-After внутри
+worker и не выдаёт фиктивную успешную страницу. Блокирующие callers сохраняют
+прерываемое общим stop event ожидание.
 
 ## Analysis and display
 

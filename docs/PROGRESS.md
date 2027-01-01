@@ -42,8 +42,20 @@
   Свежий прогон перед публикацией — **922 passed in 28.03s**.
 - Опубликован **Draft PR #19**:
   https://github.com/dimO4KA26/pAI-Gifts/pull/19, ветка `pr4-onchain-sales`.
-  Независимое read-only ревью ещё выполняется. Draft не предназначен для
-  merge: live оконная догрузка не прошла. `main` не менялся, PR 5 не начинался.
+  Независимое read-only ревью `dc237e4..1edc4b8`: Critical 0, Important 2,
+  Minor 0; независимый полный pytest **922 passed in 42.88s**, range check exit 0.
+- Оба Important воспроизведены и исправлены в одном test-first проходе:
+  некорректный success (missing/null/string/int/object) теперь SourceParseError;
+  mixed page не сохраняет ни покупку, ни новый курсор (RED **10 failed/46 passed**,
+  GREEN **56 passed**). Non-waiting fetch атомарно откладывает фоновые запросы
+  при busy/cooldown без ожидания и без fake empty success; 429/503 на 3600s не
+  блокируют следующий автоалерт (RED **3 failed/56 passed**, GREEN **66 passed**).
+  Итоговый полный pytest — **934 passed in 28.35s**; compileall, node --check,
+  bash -n и diff --check — exit 0. Повторного независимого ревью не было;
+  исправления подтверждены регрессиями и полным suite.
+- Draft не предназначен для merge: live оконная догрузка не прошла.
+  `main` не менялся, PR 5 не начинался. Нет отложенных Minor по ревью PR 4;
+  унаследованное замечание PR 3 про диагностику lock остаётся за рамками.
   Recovery: `/workspace/pAI-Gifts-pr4.bundle` и
   `/workspace/pAI-Gifts-pr4-RECOVERY.md`; финальный bundle обновляется после
   публикационных коммитов. Предварительный bundle восстановлен независимым clone.

@@ -87,7 +87,20 @@ in NotificationService; optional sales_service in MessageRouter. No second threa
 - [x] Full `PYTHONPATH=/tmp/opencode/gifts-deps python3 -m pytest tests/ -q`.
 - [x] `python3 -m compileall -q bot tests`; `node --check webapp/app.js`;
   `bash -n start.sh`; `git diff --check dc237e4..HEAD` all exit 0.
-- [ ] Fresh independent read-only whole-branch review; fix Important findings
+- [x] Fresh independent read-only whole-branch review; fix Important findings
   test-first, ledger deferred Minors; record actual verification in PROGRESS.
-- [ ] Commit/push feature branch and open PR against main, never merge.
+- [x] Commit/push feature branch and open PR against main, never merge.
 - [ ] Verify remote head, clean tree, refresh and independently restore bundle.
+
+## Outcome and acceptance limits
+
+Implementation: `222e583`, `c097047`, `1edc4b8`. Draft PR #19 published.
+Independent review range dc237e4..1edc4b8: Critical 0, Important 2, Minor 0;
+independent suite 922 passed. Both Important fixed in one RED→GREEN pass:
+strict boolean purchase success with mixed-page rollback, and atomic nonwaiting
+cooldown deferral in background collector. Final author suite 934 passed in
+28.35s; syntax/diff checks exit 0. No second independent review.
+
+Draft remains: live windowed TON Center GET returned HTTP 500 server timeout,
+while latest descending query works. Successful production/window continuation
+acceptance is unproven. No main merge or PR5 work. Stable checkout preserved.

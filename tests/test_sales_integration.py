@@ -74,3 +74,83 @@ def test_history_failure_is_after_real_alert_and_does_not_change_delivery_budget
 def test_absent_history_service_returns_clear_unavailable_message():
     router = MessageRouter(AccessPolicy("42"), GiftService(FakeGiftSource()))
     assert "не настроена" in router.handle_message("/sales " + ADDRESS, 42)
+
+
+@pytest.mark.parametrize("success", [None, "true", 1, {}, "missing"])
+def test_mixed_malformed_success_page_keeps_sales_and_continuation_uncommitted(success):
+    from bot.storage.database import SalesCheckpoint
+    from tests.test_toncenter import purchase
+
+    timestamp = int(NOW.timestamp())
+    good = purchase(action_id="valid", trace_end_utime=timestamp-600)
+    bad = purchase(action_id="malformed", trace_end_utime=timestamp-600, success=success)
+    if success == "missing":
+        del bad["success"]
+    response = {"actions": [good, bad], "next_cursor": "must-not-commit"}
+    source = ToncenterSource(client=httpx.Client(transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, json=response))))
+    with FilterStorage(":memory:") as storage:
+        before = SalesCheckpoint("toncenter", timestamp-900, timestamp-300,
+                                 "original", False, timestamp-100)
+        storage.save_sales_page((), before, now=timestamp)
+        collector = SalesCollector(source, storage, now_provider=lambda: NOW)
+        collector.sync_once()
+        after = storage.get_sales_checkpoint("toncenter")
+        assert after.cursor == "original"
+        assert after.updated_at == before.updated_at
+        assert not after.complete
+        assert after.last_error == "SourceParseError"
+        assert storage.list_sales(ADDRESS, now=timestamp) == ()
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_long_history_cooldown_defers_without_starving_later_alert_cycles(status):
+    from tests.test_toncenter import Clock
+
+    clock = Clock()
+    starts = []
+    waits = []
+
+    def handle(request):
+        starts.append(clock())
+        if len(starts) == 1:
+            return httpx.Response(status, headers={"Retry-After": "3600"})
+        return httpx.Response(200, json={"actions": []})
+
+    def must_not_wait(seconds):
+        waits.append(seconds)
+        raise AssertionError("optional history must defer, not wait inside the alert worker")
+
+    delivered = []
+
+    class Sender:
+        def send(self, text, buttons=()):
+            delivered.append(text)
+            return True
+
+    listing = FakeGiftSource(buy_order_result=BuyOrderResult([]))
+    with FilterStorage(":memory:") as storage:
+        saved = storage.add_filter("Xmas Stocking", model="Snow")
+        storage.initialize_filter(saved.id, [])
+        source = ToncenterSource(client=httpx.Client(transport=httpx.MockTransport(handle)),
+                                 clock=clock, wait=must_not_wait)
+        collector = SalesCollector(source, storage, now_provider=lambda: NOW)
+        notifications = NotificationService(listing, storage, Sender(), owner_id=42,
+                                             now_provider=lambda: NOW, sales_collector=collector)
+        assert notifications.run_cycle() == 0
+        before = storage.get_sales_checkpoint("toncenter")
+        assert before.last_error == "SourceHTTPError"
+        cheap = make_lot(price_nano=7_000_000_000)
+        expensive = make_lot(external_id="expensive", price_nano=10_000_000_000)
+        listing.search_result = SearchResult([cheap, expensive], 2)
+        listing.lots[(cheap.marketplace, cheap.external_id)] = cheap
+        clock.value = 1060.0
+        assert notifications.run_cycle() == 1
+        assert len(delivered) == 1
+        assert waits == []
+        assert starts == [1000.0]
+        assert storage.get_sales_checkpoint("toncenter") == before
+        clock.value = 4600.0
+        assert notifications.run_cycle() == 0
+        assert starts == [1000.0, 4600.0]
+        assert storage.get_sales_checkpoint("toncenter").complete

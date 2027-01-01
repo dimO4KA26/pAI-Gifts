@@ -15,7 +15,7 @@ from typing import Callable, Optional
 
 import httpx
 
-from .exceptions import SourceError, SourceHTTPError, SourceNetworkError, SourceParseError
+from .exceptions import SourceError, SourceHTTPError, SourceNetworkError, SourceNotReady, SourceParseError
 from .models import CompletedSale, SalesPage
 from .ton_address import normalize_ton_address
 
@@ -33,7 +33,11 @@ def _text(value, field: str) -> str:
 def _sale(action, start: int, end: int) -> Optional[CompletedSale]:
     if not isinstance(action, dict) or not isinstance(action.get("type"), str):
         raise SourceParseError("TON Center: invalid action")
-    if action["type"] != "nft_purchase" or action.get("success") is not True:
+    if action["type"] != "nft_purchase":
+        return None
+    if type(action.get("success")) is not bool:
+        raise SourceParseError("TON Center: invalid purchase success")
+    if not action["success"]:
         return None
     finality = action.get("finality")
     if finality in ("pending", "confirmed"):
@@ -124,6 +128,7 @@ class ToncenterSource:
     def fetch_sales(
         self, *, start_utime: int, end_utime: int,
         cursor: Optional[str] = None, limit: int = 100,
+        wait_until_ready: bool = True,
     ) -> SalesPage:
         if (type(start_utime) is not int or type(end_utime) is not int
                 or not 0 <= start_utime <= end_utime <= 2**31 - 1
@@ -135,8 +140,12 @@ class ToncenterSource:
                   "end_utime": end_utime, "limit": limit, "sort": "asc"}
         if cursor is not None:
             params["cursor"] = cursor
-        with self._lock:
+        if not self._lock.acquire(blocking=wait_until_ready):
+            raise SourceNotReady("TON Center: request in progress")
+        try:
             delay = self._not_before - self._clock()
+            if not wait_until_ready and delay > 0:
+                raise SourceNotReady("TON Center: cooldown active")
             while delay > 0:
                 # Chunk huge server delays to keep Event.wait within platform bounds.
                 if self._stop.is_set() or (self._wait or self._stop.wait)(min(delay, 3600.0)):
@@ -182,3 +191,5 @@ class ToncenterSource:
             sales = tuple(sale for action in actions
                           if (sale := _sale(action, start_utime, end_utime)) is not None)
             return SalesPage(sales, next_cursor, len(actions))
+        finally:
+            self._lock.release()

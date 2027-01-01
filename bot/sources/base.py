@@ -108,4 +108,5 @@ class SalesSource(Protocol):
     def fetch_sales(
         self, *, start_utime: int, end_utime: int,
         cursor: Optional[str] = None, limit: int = 100,
+        wait_until_ready: bool = True,
     ) -> SalesPage: ...

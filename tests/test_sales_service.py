@@ -45,7 +45,7 @@ def test_one_page_each_cycle_and_reopen_keeps_filters_and_cursor(tmp_path):
         collector(feed, storage).sync_once()
     assert len(feed.calls) == 1
     assert feed.calls[0] == dict(start_utime=NOW-300-86400, end_utime=NOW-300-86400+3600,
-                                 cursor=None, limit=100)
+                                 cursor=None, limit=100, wait_until_ready=False)
     feed2 = Feed([SalesPage((), "cursor-2", 100)])
     with FilterStorage(path) as storage:
         collector(feed2, storage, now=NOW+86400).sync_once()
