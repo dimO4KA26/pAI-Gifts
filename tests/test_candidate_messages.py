@@ -1,6 +1,7 @@
 """Visible comparisons and persistent, bounded Telegram snapshots."""
 from dataclasses import replace
 from datetime import datetime, timezone
+import json
 
 import pytest
 
@@ -73,6 +74,29 @@ def test_no_comparison_is_unknown_not_zero_and_tiny_gap_not_zero_discount():
     assert "<0.01%" in tiny
 
 
+def test_alternative_number_and_bounded_listing_identifier_are_visible():
+    hit = make_hit()
+    reference = replace(hit.comparison.alternative, external_id="reference-id-" + "🎁"*10000)
+    hit = replace(hit, comparison=replace(hit.comparison, alternative=reference))
+    text = format_scan_hit(hit).text
+    assert "#102" in text and "reference-id-" in text
+    assert units(text) <= 3000 and "маржа неизвестна" in text
+
+
+@pytest.mark.parametrize("exponent", [40, 200, 1000])
+def test_source_accepted_extreme_percentage_returns_bounded_scan_reply(exponent):
+    from bot.sources.parsing import parse_nanotons_strict
+
+    subject = lot(price=parse_nanotons_strict("1" + "0"*exponent), marketplace="PORTALS")
+    alternative = lot("tiny", 1, number=102, marketplace="PORTALS")
+    scanner = ScannerService(scanner_source([subject, alternative]),
+                             image_fetcher=lambda _: None, now_provider=lambda: WHEN)
+    reply = scanner.scan_reply("Xmas Stocking")
+    assert "#101" in reply.text and "дороже альтернативы" in reply.text
+    assert ">1000000%" in reply.text and "маржа неизвестна" in reply.text
+    assert units(reply.text) <= 4096
+
+
 def test_emoji_names_never_cut_history_provenance_or_margin_and_buttons_match(tmp_path):
     with FilterStorage(tmp_path / "history.db") as storage:
         save_history(storage)
@@ -97,6 +121,10 @@ def test_original_scan_snapshot_survives_reopen_and_lower_get_price(tmp_path):
     subject = replace(lot(marketplace="PORTALS"), address=ADDRESS)
     reference = lot("reference", 10*TON, marketplace="MRKT", number=102)
     source = scanner_source([reference])
+    expected_reference = {
+        "marketplace": "MRKT", "external_id": "reference", "number": 102,
+        "price_nano": 10*TON,
+    }
     with FilterStorage(path) as storage:
         save_history(storage)
         storage.add_scan_rule("Xmas Stocking", markets=("PORTALS", "MRKT"), max_price_nano=9*TON)
@@ -106,17 +134,24 @@ def test_original_scan_snapshot_survives_reopen_and_lower_get_price(tmp_path):
         source.search_result = SearchResult([subject, reference], 2, 1, 1)
         assert service.run_cycle() == 0  # No sender: persist the snapshot.
         assert len(storage.list_pending_notifications()) == 1
+        payload = json.loads(storage.list_pending_notifications()[0]["payload"])
+        assert payload["comparison_reference"] == expected_reference
     source.search_error = SourceError("offline scan")
     source.lots[("PORTALS", "subject")] = replace(subject, price_nano=7*TON)
     later = datetime.fromtimestamp(NOW+60, timezone.utc)
     sender = FakeSender()
     with FilterStorage(path) as storage:
+        payload = json.loads(storage.list_pending_notifications()[0]["payload"])
+        assert payload["comparison_reference"] == expected_reference
         service = NotificationService(source, storage, sender, now_provider=lambda: later)
         assert service.run_cycle() == 0  # New GET price gets its own generation.
+        payload = json.loads(storage.list_pending_notifications()[0]["payload"])
+        assert payload["comparison_reference"] == expected_reference
         assert service.run_cycle() == 1
         text = sender.messages[0][0]
         assert "GET-цена: 7 TON" in text and "Исходный снимок" in text
         assert "8 TON на PORTALS против 10 TON на MRKT" in text
+        assert "reference" in text and "#102" in text
         assert "TON Center v3" in text and "2023-11-14" in text
         assert "без истории продаж" not in text
         assert "маржа неизвестна" in text and units(text) <= 4096

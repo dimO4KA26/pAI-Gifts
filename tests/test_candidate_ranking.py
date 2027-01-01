@@ -1,6 +1,7 @@
 """Comparison of actual listing samples, not projected sale prices."""
 from dataclasses import replace
 from decimal import Decimal
+from itertools import permutations
 from types import SimpleNamespace
 
 import pytest
@@ -70,6 +71,43 @@ def test_dedup_uses_cheapest_copy_before_symbol_matching_counts_unique_gifts():
     assert result.level == "model_backdrop" and result.count == 2
     assert result.alternative.external_id == "incomplete"
     assert result.alternative.price_nano == 9*TON
+
+
+def test_transitive_aliases_exclude_whole_own_nft_without_subject_in_sample():
+    subject = replace(lot(number=None), address=ADDRESS)
+    copy = lot("copy", 9*TON, number=102)
+    bridge = replace(lot("bridge", 10*TON, number=102), address=ADDRESS)
+    for sample in permutations((copy, bridge)):
+        assert compare_listing(subject, sample) is None
+
+
+def test_transitive_aliases_never_resurrect_expensive_complete_copy():
+    cheapest = lot("incomplete", 9*TON, number=102, symbol=None)
+    complete = replace(lot("complete", 10*TON, number=103), address=ADDRESS)
+    bridge = replace(lot("bridge", 11*TON, number=102), address=ADDRESS)
+    for sample in permutations((cheapest, complete, bridge)):
+        result = compare_listing(lot(), sample)
+        assert result.level == "model_backdrop"
+        assert result.alternative.external_id == "incomplete"
+        assert result.count == 1
+
+
+def test_transitive_aliases_count_one_unique_other_nft():
+    cheapest = lot("cheapest", 9*TON, number=102)
+    copy = replace(lot("copy", 10*TON, number=103), address=ADDRESS)
+    bridge = replace(lot("bridge", 11*TON, number=102), address=ADDRESS)
+    for sample in permutations((cheapest, copy, bridge)):
+        result = compare_listing(lot(), sample)
+        assert result.count == 1
+        assert result.alternative.external_id == "cheapest"
+
+
+@pytest.mark.parametrize("price", [0, -1])
+def test_nonpositive_cheapest_copy_blocks_expensive_duplicate(price):
+    cheapest = lot("nonpositive", price, number=102, symbol=None)
+    expensive = lot("expensive", 10*TON, number=102)
+    for sample in permutations((cheapest, expensive)):
+        assert compare_listing(lot(), sample) is None
 
 
 @pytest.mark.parametrize("price,expected", [(10*TON, "0"), (12*TON, "-20"), (8*TON, "20")])

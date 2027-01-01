@@ -37,17 +37,37 @@ def compare_listing(lot: Lot, sample: tuple[Lot, ...]) -> Optional[ListingCompar
     model, backdrop = _attribute(lot, "model"), _attribute(lot, "backdrop")
     if not model or not backdrop:
         return None
-    # Cheapest copy wins BEFORE attribute matching; never borrow missing
-    # attributes from another listing or resurrect a more expensive copy.
-    seen: set[tuple] = set()
-    own = _aliases(lot)
+    # Resolve whole identity components first: a later row can bridge an
+    # address-only copy to a numbered copy already seen at a lower price.
+    copies = (lot, *sample)
+    parents = list(range(len(copies)))
+
+    def root(index):
+        while parents[index] != index:
+            parents[index] = parents[parents[index]]
+            index = parents[index]
+        return index
+
+    owners: dict[tuple, int] = {}
+    for index, copy in enumerate(copies):
+        for alias in _aliases(copy):
+            previous = owners.setdefault(alias, index)
+            parents[root(index)] = root(previous)
+
+    # Cheapest integer-priced representative wins BEFORE checking positivity
+    # or attributes. A zero/negative cheapest copy cannot revive a dearer one.
+    seen: set[int] = set()
+    own = root(0)
     matches = []
-    for other in sorted((s for s in sample if type(s.price_nano) is int and s.price_nano > 0),
-                        key=lambda s: (s.price_nano, normalize_name(s.marketplace), s.external_id)):
-        aliases = _aliases(other)
-        duplicate = bool(aliases & seen)
-        seen.update(aliases)
-        if duplicate or aliases & own:
+    for index in sorted((i for i in range(1, len(copies)) if type(copies[i].price_nano) is int),
+                        key=lambda i: (copies[i].price_nano, normalize_name(copies[i].marketplace),
+                                       copies[i].external_id)):
+        group = root(index)
+        if group == own or group in seen:
+            continue
+        seen.add(group)
+        other = copies[index]
+        if other.price_nano <= 0:
             continue
         if (normalize_name(other.collection) == normalize_name(lot.collection)
                 and _attribute(other, "model") == model

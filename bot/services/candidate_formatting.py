@@ -22,6 +22,10 @@ def _utc(value):
 
 
 def _percent(value):
+    # Source prices are unbounded integers. Cap only the displayed magnitude,
+    # before quantize can overflow Decimal precision or grow the message.
+    if value > Decimal("1000000"):
+        return ">1000000"
     if 0 < value < Decimal("0.01"):
         return "<0.01"
     return format(value.quantize(Decimal("0.01")), "f").rstrip("0").rstrip(".")
@@ -44,7 +48,9 @@ def comparison_text(hit):
     basis = ("точное совпадение по атрибутам, номер может отличаться"
              if comparison.level == "exact" else
              "сравнение по модель+фон, символ отличается или неизвестен; номер может отличаться")
-    return f"{line}\n{basis}; альтернатив: {comparison.count}."
+    number = f"#{label(alternative.number, 28)}" if alternative.number is not None else "номер неизвестен"
+    reference = f"Альтернатива: {number}; ID: {label(alternative.external_id, 80)}."
+    return f"{line}\n{basis}; альтернатив: {comparison.count}.\n{reference}"
 
 
 def history_text(hit):
