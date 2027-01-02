@@ -278,13 +278,16 @@ class NotificationService:
                 # News are isolated, last, and never counted as lot deliveries.
                 if self._news is not None and not self._is_paused() and not self._is_stopped():
                     try:
-                        if not self._news.has_pending:
+                        send = self._send_news if self._sender is not None else None
+                        if self._news.has_pending:
+                            # Only an actual retry takes the place of collection.
+                            attempted = self._news.deliver(send, ready=self._delivery_ready)
+                            if not attempted and not self._is_paused() and not self._is_stopped():
+                                self._news.sync_once()
+                        else:
                             self._news.sync_once()
-                        if not self._is_paused() and not self._is_stopped():
-                            self._news.deliver(
-                                self._send_news if self._sender is not None else None,
-                                ready=self._delivery_ready,
-                            )
+                            if not self._is_paused() and not self._is_stopped():
+                                self._news.deliver(send, ready=self._delivery_ready)
                     except Exception as error:
                         self._news.note_error(error)
                         logger.exception("news failed independently of alerts")

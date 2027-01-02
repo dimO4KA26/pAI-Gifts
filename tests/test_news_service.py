@@ -152,6 +152,24 @@ def test_age_after_ready_and_clock_rollback_never_send_future_or_delete_it():
         assert db.news.delivery_state()["last_attempt"] is None
 
 
+def test_promo_does_not_consume_digest_slot_or_appear_in_local_news():
+    with FilterStorage(":memory:") as db:
+        page(db.news, [post(1)])
+        source = Source(db)
+        source.fetch = lambda name: (
+            post(2, text="Stake gifts for 200% APR profit! Instant withdrawals."),
+            post(3, text="Portals marketplace fee changed to 1%. Join our giveaway!"),
+        )
+        service = NewsService(db, source, now_provider=Clock())
+        service.sync_once()
+        sent = []
+        assert service.deliver(lambda text, buttons: sent.append((text, buttons)) is None)
+        text, buttons = sent[0]
+        assert [b.url for b in buttons] == ["https://t.me/telegram/3"]
+        assert "APR" not in text and "APR" not in service.reply().text
+        assert db.news.candidates(now=NOW) == ()
+
+
 def test_empty_status_distinguishes_never_loaded_error_and_filtered():
     with FilterStorage(":memory:") as db:
         service = NewsService(db, Source(db), now_provider=Clock())

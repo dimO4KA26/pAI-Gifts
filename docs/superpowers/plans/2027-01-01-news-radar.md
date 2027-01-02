@@ -76,7 +76,7 @@
 
 - [ ] Write failing tests with fake clock/source/sender: one oldest due source/tick, persisted claim before HTTP and reopen; failure per-source status without starvation; first successful parse baseline; no sender/disabled/stop no claim/send; local reply/status perform no HTTP/no writes, including paused/disabled saved history.
 - [ ] Add digest failure tests: persist before callback, false/exception waits3600, reopen uses same text/buttons/IDs without HTTP, true only included marked; up to5 then next hour; age skipped with status; clock rollback doesn't delete future or bypass last attempt; pending future not sent; ready cancellation no attempt consumed.
-- [ ] Run service tests RED; implement tick/error isolation and bounded error type strings, last successful/visible/source attempts status with UTC, failures do not mutate baseline. Pending retry chosen before sync in worker to avoid HTTP on retry; normal new digest may follow one sync. Use current clock immediately before claim/send, expiry checked after spacing.
+- [ ] Run service tests RED; implement tick/error isolation and bounded error type strings, last successful/visible/source attempts status with UTC, failures do not mutate baseline. Only an actual pending send skips HTTP; while waiting for retry, one due source can still sync. A normal new digest may follow one sync. Use current clock immediately before claim/send, expiry checked after spacing.
 - [ ] Run all news tests GREEN; update PROGRESS and commit.
 
 ### Task 4: Worker priority, shared delivery spacing, owner commands and lifecycle

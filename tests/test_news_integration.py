@@ -98,6 +98,28 @@ def test_unexpected_news_exception_is_not_a_thermos_failure_and_no_sender_no_sen
         assert db.news.delivery_state()["last_attempt"] is None
 
 
+@pytest.mark.parametrize("elapsed,attempt", [(901, True), (-1, False), (3600, True)])
+def test_pending_allows_collection_when_retry_cannot_run(elapsed, attempt):
+    class Sender:
+        def send(self, *args):
+            pytest.fail("unexpected retry")
+
+    with FilterStorage(":memory:") as db:
+        clock = Clock()
+        news = prepare(db, clock=clock)
+        assert news.deliver(lambda *args: False, ready=lambda: attempt) == attempt
+        saved = db.news.pending()
+        assert saved is not None
+        clock.value += elapsed
+        sender = None if elapsed == 3600 else Sender()
+        worker = NotificationService(FakeGiftSource(), db, sender, news_service=news, now_provider=clock)
+        assert worker.run_cycle() == 0
+        assert news._source.calls == ["telegram"]
+        assert db.news.states()[0]["last_success"] == clock.value
+        assert db.news.pending() == saved
+        assert db.news.delivery_state()["last_attempt"] == (NOW if attempt else None)
+
+
 def test_pending_retry_never_http_and_news_to_lot_spacing():
     delivery = [0.0]
     with FilterStorage(":memory:") as db:

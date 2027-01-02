@@ -8,6 +8,15 @@ from bot.services.links import Button, Reply
 from bot.sources.news import NEWS_SOURCES, valid_post_id
 
 DISCLAIMER = "Это сообщения источников, не проверенные сделки и не оценка будущей прибыли. Превью может быть неполным."
+_PROMO = re.compile(
+    r"розыгрыш|розыгра|турнир|разыгра|доходност|прибыл|giveaway|raffle|tournament|staking|"
+    r"\bstake\b|\bapr\b|profit|\bcs2\b|prediction|прогноз"
+)
+_CHANGE = re.compile(
+    r"снижен|повышен|измен[её]н|приостанов|возобнов|недоступ|снова доступ|сбо[йи]|техработ|"
+    r"\b(changed|reduced|lowered|increased|suspended|resumed|disabled|restored|unavailable|"
+    r"now available|maintenance|outage|downtime)\b"
+)
 
 
 def classify_news(text: str) -> str | None:
@@ -16,17 +25,18 @@ def classify_news(text: str) -> str | None:
     market = gift or bool(re.search(r"\b(portals|mrkt|getgems|marketplace)\b|площадк|маркет", text))
     if not market:
         return None
-    # Operational changes matter even when the same post has a promo footer.
+    # In a promotion, require a change or incident in the same clause as
+    # the operational term. An invitation to deposit gifts isn't an update.
+    promo = _PROMO.search(text)
+    clauses = [part for part in re.split(r"[.!?;\n]", text) if _CHANGE.search(part)] if promo else [text]
     for pattern, label in (
         (r"комисси|\bfees?\b", "комиссии"),
         (r"вывод|ввод|перевод|withdraw|deposit|transfer", "переводы"),
         (r"ограничен|сбо[йи]|недоступ|обслуживан|maintenance|outage|restrict|downtime", "ограничения/сбои"),
     ):
-        if re.search(pattern, text):
+        if any(re.search(pattern, part) for part in clauses):
             return label
-    if re.search(r"розыгрыш|розыгра|турнир|разыгра|доходност|прибыл|giveaway|raffle|tournament|staking|\bstake\b|\bapr\b|profit|\bcs2\b|prediction|прогноз", text):
-        return None
-    return "подарки" if gift else None
+    return "подарки" if gift and not promo else None
 
 
 def format_news(rows, *, heading: str, status: str = "") -> Reply:

@@ -125,3 +125,50 @@ def test_success_and_already_stopped_source():
         event.set()
         with pytest.raises(NewsSourceError):
             source.fetch("telegram")
+
+
+@pytest.mark.parametrize("phase", ["headers", "framing"])
+@pytest.mark.parametrize("stop_at", [None, 3])
+def test_deadline_and_interrupt_inside_http_protocol(phase, stop_at):
+    # Exercise the real HTTP/1.1 parser. Neither an incomplete header nor a
+    # chunk extension produces any iter_raw() data for the caller to check.
+    clock = [0.0]
+    timeouts = []
+    prefix = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    drip = prefix if phase == "headers" else b"1;slow=" + b"a" * 32 + b"\r\nx\r\n0\r\n\r\n"
+    parts = iter(([prefix] if phase == "framing" else []) + [bytes([b]) for b in drip])
+
+    class Network:
+        closed = False
+
+        def connect_tcp(self, **kwargs):
+            return self
+
+        def start_tls(self, **kwargs):
+            return self
+
+        def get_extra_info(self, name):
+            return None
+
+        def write(self, data, timeout):
+            pass
+
+        def read(self, max_bytes, timeout):
+            timeouts.append(timeout)
+            clock[0] += 1
+            if len(timeouts) == stop_at:
+                source.interrupt()
+            return next(parts, b"")
+
+        def close(self):
+            self.closed = True
+
+    network = Network()
+    transport = httpx.HTTPTransport(trust_env=False)
+    transport._pool._network_backend = network
+    with NewsSource(client=httpx.Client(transport=transport), clock=lambda: clock[0]) as source:
+        with pytest.raises(NewsSourceError, match="stopped or deadline"):
+            source.fetch("telegram")
+        assert len(timeouts) == (stop_at or 10)
+        assert timeouts[-1] == (2.0 if stop_at else 1.0)
+        assert network.closed

@@ -145,12 +145,59 @@ def _retry_after(value: str | None, now: float) -> int | None:
         return None
 
 
+class _DeadlineStream:
+    """Apply the current request's remaining budget below HTTP/1.1 framing."""
+
+    def __init__(self, stream, budget):
+        self._stream = stream
+        self._budget = budget
+
+    def start_tls(self, *, timeout, **kwargs):
+        try:
+            self._stream = self._stream.start_tls(timeout=self._budget(timeout), **kwargs)
+        except Exception:
+            self.close()
+            raise
+        return self
+
+    def read(self, max_bytes, timeout=None):
+        return self._stream.read(max_bytes, timeout=self._budget(timeout))
+
+    def write(self, buffer, timeout=None):
+        self._stream.write(buffer, timeout=self._budget(timeout))
+
+    def get_extra_info(self, info):
+        return self._stream.get_extra_info(info)
+
+    def close(self):
+        self._stream.close()
+
+
+class _DeadlineBackend:
+    def __init__(self, backend, budget):
+        self._backend = backend
+        self._budget = budget
+
+    def connect_tcp(self, *, timeout, **kwargs):
+        stream = self._backend.connect_tcp(timeout=self._budget(timeout), **kwargs)
+        return _DeadlineStream(stream, self._budget)
+
+
 class NewsSource:
     def __init__(self, *, client=None, clock=time.monotonic, stop_event=None,
                  wall_clock=time.time):
-        self._client = client if client is not None else httpx.Client(
-            trust_env=False, follow_redirects=False, timeout=2.0,
-        )
+        if client is None:
+            transport = httpx.HTTPTransport(trust_env=False, retries=0)
+            client = httpx.Client(transport=transport, trust_env=False, follow_redirects=False, timeout=2.0)
+        else:
+            transport = client._transport
+        # httpx 0.29 has no public network-backend hook. Wrap only this
+        # reader's private pool, before any connection can be opened. Mock
+        # transports have no sockets and use the response checks below.
+        if isinstance(transport, httpx.HTTPTransport):
+            pool = transport._pool
+            pool._network_backend = _DeadlineBackend(pool._network_backend, self._budget)
+        self._client = client
         self._clock = clock
         self._wall_clock = wall_clock
         self._stop = stop_event if stop_event is not None else threading.Event()
@@ -159,14 +206,17 @@ class NewsSource:
     def set_stop_event(self, event):
         self._stop = event
 
-    def _check(self, start):
-        if self._closed or self._stop.is_set() or self._clock() - start >= 10:
+    def _budget(self, timeout=None):
+        remaining = self._deadline - self._clock()
+        if self._closed or self._stop.is_set() or remaining <= 0:
             raise NewsSourceError("news request stopped or deadline exceeded")
+        return min(remaining, timeout if timeout is not None else 2.0)
 
     def fetch(self, source: str) -> tuple[NewsPost, ...]:
         validate_source(source)
-        start = self._clock()
-        self._check(start)
+        # One synchronous worker owns this reader, including reused streams.
+        self._deadline = self._clock() + 10
+        self._budget()
         try:
             # Explicit request prevents an injected client's cookies/auth being
             # copied into public requests. No URL supplied by a publication.
@@ -175,7 +225,7 @@ class NewsSource:
                 "User-Agent": "pai-gifts-news/0.1",
             }, extensions={"timeout": {k: 2.0 for k in ("connect", "read", "write", "pool")}})
             with closing(self._client.send(request, stream=True, follow_redirects=False, auth=None)) as response:
-                self._check(start)
+                self._budget()
                 if response.status_code != 200:
                     raise NewsSourceError(f"HTTP {response.status_code}", retry_after=_retry_after(
                         response.headers.get("retry-after"), self._wall_clock()))
@@ -185,18 +235,18 @@ class NewsSource:
                 # MockTransport may supply an already consumed response.
                 chunks = (response.content,) if response.is_stream_consumed else response.iter_raw()
                 for chunk in chunks:
-                    self._check(start)
+                    self._budget()
                     if len(body) + len(chunk) > MAX_BYTES:
                         raise NewsSourceError("preview too large")
                     body.extend(chunk)
-                self._check(start)
+                self._budget()
                 return parse_news_page(source, body.decode("utf-8", errors="replace"))
         except httpx.HTTPError as error:
             raise NewsSourceError(type(error).__name__) from error
 
     def interrupt(self):
         # Do not race httpx.close against an active read; the 2s read timeout
-        # bounds that operation, then _check observes this event.
+        # bounds that operation, then _budget observes this event.
         self._stop.set()
 
     def close(self):
