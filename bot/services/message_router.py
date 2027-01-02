@@ -68,6 +68,7 @@ class MessageRouter:
         scanner_service=None,
         monochrome_syncer=None,
         sales_service: Optional[SalesService] = None,
+        news_service=None,
     ) -> None:
         self._access = access
         # Адрес Mini App: принимается только https:// (проверка здесь и в main.py).
@@ -88,6 +89,7 @@ class MessageRouter:
         # Необязателен: без него /monochrome отвечает «недоступен».
         self._monochrome = monochrome_syncer
         self._sales = sales_service
+        self._news = news_service
 
     def handle_message(self, text: Optional[str], user_id: int) -> str:
         """Готовый текст ответа на сообщение (обратная совместимость).
@@ -142,6 +144,11 @@ class MessageRouter:
             text = (self._sales.history(args) if self._sales is not None
                     else "История on-chain не настроена; чистый результат неизвестен.")
             return Reply(text=truncate_for_telegram(text))
+        if command == "news":
+            if self._news is None:
+                return Reply(text="Радар новостей недоступен: локальное хранилище не настроено.")
+            paused = self._notifications._is_paused() if self._notifications is not None else False
+            return self._news.reply(paused=paused)
         if command == "scan":
             if self._scanner is None:
                 return Reply(text=truncate_for_telegram(SCAN_UNAVAILABLE_TEXT))
@@ -157,6 +164,8 @@ class MessageRouter:
                     if command == "status"
                     else NOTIFICATIONS_UNAVAILABLE_TEXT
                 )
+                if command == "status" and self._news is not None:
+                    unavailable += "\n" + self._news.status_text()
                 return Reply(text=truncate_for_telegram(unavailable))
             if command == "pause":
                 return Reply(text=truncate_for_telegram(self._notifications.pause()))
